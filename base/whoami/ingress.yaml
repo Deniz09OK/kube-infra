@@ -1,0 +1,36 @@
+# Certificat Let's Encrypt STAGING emis par le resolver ACME de Traefik
+# (base/traefik/values-acme-staging.yaml). Pas de bloc `spec.tls` : Traefik deduit le domaine
+# de la regle Host, et les hosts TLS ne sont remplaces par kustomize que sur les Ingress
+# annotes cert-manager (cf. docs/hostnames.md).
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: whoami
+  namespace: whoami
+  labels:
+    app.kubernetes.io/name: whoami
+    app.kubernetes.io/instance: whoami
+    app.kubernetes.io/version: v1.12.0
+    app.kubernetes.io/component: https-test
+    app.kubernetes.io/part-of: whoami
+    app.kubernetes.io/managed-by: kustomize
+  annotations:
+    traefik.ingress.kubernetes.io/router.entrypoints: websecure
+    traefik.ingress.kubernetes.io/router.tls: "true"
+    traefik.ingress.kubernetes.io/router.tls.certresolver: letsencrypt-staging
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: whoami.CLUSTER_DOMAIN
+      http:
+        paths:
+          # Exact : /health (modifiable par POST) et /data (reponse de taille arbitraire)
+          # ne doivent pas etre joignables depuis Internet.
+          - path: /
+            pathType: Exact
+            backend:
+              service:
+                name: whoami
+                port:
+                  name: http

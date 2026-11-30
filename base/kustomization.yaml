@@ -5,6 +5,8 @@ resources:
   - argocd/
   - headlamp/
   - traefik/
+  # Service de test jetable (SEC-21) : a retirer apres validation (cf. whoami/README.md)
+  - whoami/
 
 # Hostnames sslip.io (SEC-20) : remplace le segment `CLUSTER_DOMAIN` de `<service>.CLUSTER_DOMAIN`
 # par le suffixe de cluster-domain.yaml, dans tous les Ingress de base/ (charts Helm inclus).
