@@ -1,46 +1,64 @@
 ---
 - name: Installer les dépendances pour containerd
-  ansible.builtin.apt:
+  ansible.builtin.dnf:
     name:
-      - apt-transport-https
-      - ca-certificates
+      - tar
+      - gzip
       - curl
-      - gnupg
-      - lsb-release
+      - gnupg2
     state: present
     update_cache: true
 
-- name: Créer le répertoire de keyring pour Docker/Containerd
-  ansible.builtin.file:
-    path: /etc/apt/keyrings
-    state: directory
-    mode: "0755"
+- name: Télécharger et installer containerd {{ containerd_version }} binaire GitHub ARM64
+  ansible.builtin.unarchive:
+    src: "https://github.com/containerd/containerd/releases/download/v{{ containerd_version }}/containerd-{{ containerd_version }}-linux-arm64.tar.gz"
+    dest: /usr/local
+    remote_src: true
+    creates: /usr/local/bin/containerd
+    extra_opts:
+      - --strip-components=1
+  when: ansible_architecture == "aarch64"
 
-- name: Ajouter la clé GPG officielle Docker
-  ansible.builtin.shell:
-    cmd: >-
-      set -o pipefail &&
-      curl -fsSL "https://download.docker.com/linux/{{ kube_os_distro }}/gpg" |
-      gpg --dearmor -o /etc/apt/keyrings/docker.gpg &&
-      chmod a+r /etc/apt/keyrings/docker.gpg
-    creates: /etc/apt/keyrings/docker.gpg
-    executable: /bin/bash
+- name: Vérifier le SHA256 du binaire containerd
+  ansible.builtin.shell: |
+    set -o pipefail && \
+    echo "{{ containerd_sha256_arm64 }}  /usr/local/bin/containerd" | sha256sum -c -
+  changed_when: false
+  failed_when: false
+  register: containerd_sha_check
+  ignore_errors: true
 
-- name: Ajouter le dépôt stable Docker/Containerd
+- name: Échouer si le SHA256 ne correspond pas
+  ansible.builtin.fail:
+    msg: "SHA256 mismatch pour containerd {{ containerd_version }}. Attendu: {{ containerd_sha256_arm64 }}"
+  when: containerd_sha_check.rc != 0
+
+- name: Créer le service systemd pour containerd
   ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/docker.list
+    dest: /etc/systemd/system/containerd.service
     mode: "0644"
-    content: >-
-      deb [arch={{ kube_os_arch }} signed-by=/etc/apt/keyrings/docker.gpg]
-      https://download.docker.com/linux/{{ kube_os_distro }}
-      {{ ansible_distribution_release }} stable
-  notify: Redémarrer containerd
+    content: |
+      [Unit]
+      Description=containerd container runtime
+      Documentation=https://containerd.io
+      After=network.target local-fs.target
 
-- name: Installer containerd.io
-  ansible.builtin.apt:
-    name: containerd.io
-    state: present
-    update_cache: true
+      [Service]
+      ExecStartPre=-/sbin/modprobe overlay
+      ExecStart=/usr/local/bin/containerd
+      Type=notify
+      Delegate=yes
+      KillMode=process
+      Restart=always
+      RestartSec=5
+      LimitNPROC=infinity
+      LimitCORE=infinity
+      LimitNOFILE=infinity
+      TasksMax=infinity
+      OOMScoreAdjust=-999
+
+      [Install]
+      WantedBy=multi-user.target
 
 - name: Créer le dossier de configuration containerd
   ansible.builtin.file:
@@ -48,15 +66,33 @@
     state: directory
     mode: "0755"
 
-- name: Déployer la configuration personnalisée containerd (SystemdCgroup = true)
-  ansible.builtin.template:
-    src: config.toml.j2
+- name: Générer la configuration par défaut containerd
+  ansible.builtin.command:
+    cmd: /usr/local/bin/containerd config default
+  register: containerd_default_config
+  changed_when: false
+
+- name: Sauvegarder la configuration par défaut
+  ansible.builtin.copy:
     dest: /etc/containerd/config.toml
+    content: "{{ containerd_default_config.stdout }}"
     mode: "0644"
-  notify: Redémarrer containerd
+
+- name: Configurer SystemdCgroup = true et pause image
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: 'SystemdCgroup = false'
+    replace: 'SystemdCgroup = true'
+
+- name: Configurer la pause image
+  ansible.builtin.replace:
+    path: /etc/containerd/config.toml
+    regexp: 'sandbox_image = "registry.k8s.io/pause:3\.\d+"'
+    replace: 'sandbox_image = "{{ containerd_pause_image }}"'
 
 - name: S'assurer que containerd est démarré et activé au démarrage
   ansible.builtin.systemd:
     name: containerd
     state: started
     enabled: true
+    daemon_reload: true

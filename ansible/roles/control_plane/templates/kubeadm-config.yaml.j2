@@ -1,0 +1,43 @@
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: "{{ ansible_default_ipv4.address }}"
+  bindPort: 6443
+nodeRegistration:
+  criSocket: "unix:///run/containerd/containerd.sock"
+  kubeletExtraArgs:
+    cgroup-driver: systemd
+---
+apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: "v{{ kube_version }}"
+controlPlaneEndpoint: "{{ kube_control_plane_endpoint }}"
+certificatesDir: /etc/kubernetes/pki
+clusterName: kubernetes
+apiServer:
+  certSANs:
+    - "{{ kube_control_plane_endpoint.split(':')[0] }}"
+    {% for san in control_plane_cert_sans.split(',') %}
+    - "{{ san }}"
+    {% endfor %}
+  extraArgs:
+    advertise-address: "{{ ansible_default_ipv4.address }}"
+    bind-address: "0.0.0.0"
+controllerManager:
+  extraArgs:
+    bind-address: "0.0.0.0"
+    node-cidr-mask-size: "24"
+scheduler:
+  extraArgs:
+    bind-address: "0.0.0.0"
+networking:
+  podSubnet: "{{ pod_network_cidr }}"
+  serviceSubnet: "10.96.0.0/12"
+  dnsDomain: "cluster.local"
+criSocket: "unix:///run/containerd/containerd.sock"
+imageRepository: "registry.k8s.io"
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+protectKernelDefaults: true

@@ -1,0 +1,6 @@
+---
+- name: Redémarrer kubelet
+  ansible.builtin.systemd:
+    name: kubelet
+    state: restarted
+    enabled: true

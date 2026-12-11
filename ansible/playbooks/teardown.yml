@@ -1,0 +1,132 @@
+---
+- name: Teardown complet du cluster Kubernetes
+  hosts: k8s_cluster
+  become: true
+  gather_facts: true
+  vars:
+    reset_confirmation: "yes-i-want-to-destroy"
+  tasks:
+    - name: Vérifier la confirmation de destruction
+      ansible.builtin.fail:
+        msg: "Teardown annulé. Pour confirmer, passez --extra-vars 'reset_confirmation=yes-i-want-to-destroy'"
+      when: reset_confirmation != "yes-i-want-to-destroy"
+
+    - name: Vérifier si kubeadm est installé
+      ansible.builtin.stat:
+        path: /usr/bin/kubeadm
+      register: kubeadm_bin
+
+    - name: Réinitialiser le nœud Kubernetes (kubeadm reset)
+      ansible.builtin.command:
+        cmd: kubeadm reset -f --cri-socket unix:///run/containerd/containerd.sock
+      when: kubeadm_bin.stat.exists
+      ignore_errors: true
+      changed_when: false
+
+    - name: Arrêter et désactiver kubelet
+      ansible.builtin.systemd:
+        name: kubelet
+        state: stopped
+        enabled: false
+      ignore_errors: true
+
+    - name: Arrêter et désactiver containerd
+      ansible.builtin.systemd:
+        name: containerd
+        state: stopped
+        enabled: false
+      ignore_errors: true
+
+    - name: Nettoyer les répertoires Kubernetes
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/kubernetes
+        - /var/lib/kubelet
+        - /var/lib/etcd
+        - /etc/cni
+        - /opt/cni
+        - /run/containerd
+        - /var/lib/containerd
+        - /var/log/pods
+        - /var/log/containers
+      ignore_errors: true
+
+    - name: Flush iptables
+      ansible.builtin.shell: |
+        iptables -F && iptables -t nat -F && iptables -t mangle -F && iptables -X
+      ignore_errors: true
+      changed_when: false
+
+    - name: Supprimer les interfaces réseau CNI
+      ansible.builtin.shell: |
+        ip link show | grep -E '(cni|flannel|calico|tunl|vxlan)' | awk '{print $2}' | sed 's/@.*//' | sed 's/://' | xargs -r ip link delete
+      ignore_errors: true
+      changed_when: false
+
+    - name: Supprimer les règles versionlock dnf
+      ansible.builtin.command:
+        cmd: dnf versionlock delete kubelet kubeadm kubectl
+      ignore_errors: true
+      changed_when: false
+
+    - name: Supprimer le repo Kubernetes
+      ansible.builtin.file:
+        path: /etc/yum.repos.d/kubernetes.repo
+        state: absent
+
+    - name: Supprimer la clé GPG Kubernetes
+      ansible.builtin.file:
+        path: /etc/pki/rpm-gpg/RPM-GPG-KEY-kubernetes
+        state: absent
+
+    - name: Supprimer le service systemd containerd
+      ansible.builtin.file:
+        path: /etc/systemd/system/containerd.service
+        state: absent
+      notify: Recharger systemd
+
+    - name: Supprimer la configuration containerd
+      ansible.builtin.file:
+        path: /etc/containerd
+        state: absent
+
+    - name: Supprimer les binaires containerd
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /usr/local/bin/containerd
+        - /usr/local/bin/containerd-shim-runc-v2
+        - /usr/local/bin/ctr
+        - /usr/local/bin/crictl
+        - /usr/local/bin/runc
+      ignore_errors: true
+
+    - name: Supprimer les modules noyau chargés
+      ansible.builtin.shell: |
+        modprobe -r overlay br_netfilter 2>/dev/null || true
+      ignore_errors: true
+      changed_when: false
+
+    - name: Supprimer la configuration modules noyau
+      ansible.builtin.file:
+        path: /etc/modules-load.d/k8s.conf
+        state: absent
+
+    - name: Supprimer la configuration sysctl
+      ansible.builtin.file:
+        path: /etc/sysctl.d/k8s.conf
+        state: absent
+
+    - name: Appliquer sysctl nettoyé
+      ansible.builtin.command:
+        cmd: sysctl --system
+      ignore_errors: true
+      changed_when: false
+
+  handlers:
+    - name: Recharger systemd
+      ansible.builtin.systemd:
+        daemon_reload: true

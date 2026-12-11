@@ -6,6 +6,14 @@
 
 - name: Joindre le nœud au cluster Kubernetes
   ansible.builtin.command:
-    cmd: "{{ hostvars[groups['control_plane'][0]]['control_plane_node_join_command'] }}"
+    cmd: "{{ hostvars[groups['control_plane'][0]]['control_plane_node_join_command'] }} --cri-socket unix:///run/containerd/containerd.sock"
     creates: /etc/kubernetes/kubelet.conf
   when: not workers_kubelet_conf.stat.exists
+
+- name: Configurer kubelet cgroup-driver=systemd sur worker
+  ansible.builtin.lineinfile:
+    path: /etc/sysconfig/kubelet
+    regexp: '^KUBELET_EXTRA_ARGS='
+    line: 'KUBELET_EXTRA_ARGS="--cgroup-driver=systemd"'
+    create: true
+  notify: Redémarrer kubelet
