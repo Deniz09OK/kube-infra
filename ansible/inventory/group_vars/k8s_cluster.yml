@@ -1,6 +1,6 @@
 ---
 # Connexion via AWS SSM (pas de SSH externe)
-ansible_connection: community.aws.aws_ssm
+ansible_connection: amazon.aws.aws_ssm
 ansible_user: ec2-user
 ansible_aws_ssm_region: eu-central-1
 
