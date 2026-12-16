@@ -62,6 +62,14 @@ providers:
     safeNaming: false
   kubernetesIngress:
     enabled: true
+    # Status des Ingress : un Service NodePort n'a pas d'adresse LoadBalancer a recopier
+    # (publishedService), et ArgoCD laisse un Ingress sans status en "Progressing".
+    # On publie le noeud qui recoit le trafic : son nom, pour ne pas dupliquer l'IP de
+    # base/cluster-domain.yaml (SEC-20).
+    publishedService:
+      enabled: false
+    ingressEndpoint:
+      hostname: kube-1
   kubernetesGateway:
     enabled: false
 
@@ -71,6 +79,12 @@ global:
 
 log:
   level: INFO
+  format: json
+
+# Une ligne JSON par requete routee, sur stdout. Les en-tetes (cookies, jetons) ne sont pas
+# journalises : defaut du chart (accessLog.fields.headers.defaultMode: drop).
+accessLog:
+  enabled: true
   format: json
 
 ports:

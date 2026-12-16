@@ -1,0 +1,11 @@
+# whoami — service de test HTTPS JETABLE (SEC-21)
+# Valide la chaine DNS sslip.io -> Traefik -> TLS avant d'exposer les vrais services (SEC-22).
+# A retirer de base/kustomization.yaml une fois la validation consignee (cf. README.md).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: whoami
+resources:
+  - namespace.yaml
+  - deployment.yaml
+  - service.yaml
+  - ingress.yaml

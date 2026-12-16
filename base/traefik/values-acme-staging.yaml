@@ -1,0 +1,19 @@
+# Resolver ACME Let's Encrypt STAGING — TEMPORAIRE (SEC-21)
+#
+# Sert uniquement a valider la chaine HTTPS avec base/whoami avant cert-manager.
+# A RETIRER AVANT SEC-22 : des qu'un resolver HTTP-01 est configure, Traefik intercepte
+# /.well-known/acme-challenge/ sur l'entrypoint web, et les challenges HTTP-01 de
+# cert-manager echoueraient. Retrait : supprimer `additionalValuesFiles` dans
+# kustomization.yaml (cf. base/whoami/README.md).
+#
+# - staging : certificats non reconnus par les navigateurs (curl -k), limites de debit larges
+# - storage : volume /data en emptyDir (defaut du chart). Le certificat est redemande a chaque
+#   redemarrage du pod, ce qui est sans consequence en staging.
+# - pas d'email : facultatif pour Let's Encrypt, et pas d'adresse personnelle dans le repo
+certificatesResolvers:
+  letsencrypt-staging:
+    acme:
+      caServer: https://acme-staging-v02.api.letsencrypt.org/directory
+      storage: /data/acme-staging.json
+      httpChallenge:
+        entryPoint: web

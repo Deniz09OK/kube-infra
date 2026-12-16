@@ -8,6 +8,7 @@ Point d'entree HTTP(S) unique du cluster. Il est installe depuis le chart offici
 |---|---|
 | `kustomization.yaml` | Namespace `traefik` et inflation du chart (CRD incluses) |
 | `values.yaml` | Configuration du chart (exposition, entrypoints, ressources, labels, securite) |
+| `values-acme-staging.yaml` | **Temporaire (SEC-21)** : resolver Let's Encrypt staging, a retirer avant cert-manager (voir [base/whoami](../whoami/README.md)) |
 | `namespace.yaml` | Namespace `traefik` labellise |
 | `middleware-redirect-https.yaml` | Middleware `redirect-https` (HTTP -> HTTPS), a activer route par route |
 
@@ -33,6 +34,11 @@ Le lab n'a pas de LoadBalancer cloud : la seule IP publique stable est celle de 
 
 - **par route** : annotation `traefik.ingress.kubernetes.io/router.middlewares: traefik-redirect-https@kubernetescrd` sur l'Ingress ;
 - **globale** : decommenter `ports.web.http.redirections` dans `values.yaml`, avec `allowACMEByPass: true`.
+
+## Logs et status des Ingress
+
+- **Access logs** : une ligne JSON par requete routee sur stdout (`kubectl -n traefik logs deploy/traefik`), sans les en-tetes.
+- **Status des Ingress** : Traefik publie `kube-1` comme adresse (`ingressEndpoint.hostname`). Un Service NodePort n'a pas d'adresse a recopier, et sans status ArgoCD laisserait chaque Ingress en `Progressing`.
 
 ## Dashboard
 

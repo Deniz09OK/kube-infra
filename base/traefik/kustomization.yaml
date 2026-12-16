@@ -17,3 +17,6 @@ helmCharts:
     namespace: traefik
     includeCRDs: true
     valuesFile: values.yaml
+    # Temporaire (SEC-21) : resolver Let's Encrypt staging, a retirer avant cert-manager (SEC-22)
+    additionalValuesFiles:
+      - values-acme-staging.yaml

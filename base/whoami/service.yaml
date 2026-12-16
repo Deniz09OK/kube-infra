@@ -1,0 +1,23 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: whoami
+  namespace: whoami
+  labels:
+    app.kubernetes.io/name: whoami
+    app.kubernetes.io/instance: whoami
+    app.kubernetes.io/version: v1.12.0
+    app.kubernetes.io/component: https-test
+    app.kubernetes.io/part-of: whoami
+    app.kubernetes.io/managed-by: kustomize
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: whoami
+    app.kubernetes.io/instance: whoami
+  ports:
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
