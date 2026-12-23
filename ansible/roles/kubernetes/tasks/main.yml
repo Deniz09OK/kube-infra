@@ -29,17 +29,16 @@
       - "kubeadm-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
       - "kubelet-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
       - "kubectl-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
+      - cri-tools
     state: present
     allow_downgrade: false
     disable_gpg_check: false
 
 - name: Vérifier les NEVRA des outils après DNF (y compris si une version plus récente est déjà présente)
-  ansible.builtin.command:
-    argv: [rpm, -q, --queryformat, '%{VERSION}-%{RELEASE}.%{ARCH}', "{{ item }}"]
-  loop: [kubeadm, kubelet, kubectl]
-  register: kube_installed_rpm
-  changed_when: false
-  failed_when: kube_installed_rpm.rc != 0 or kube_installed_rpm.stdout != kube_version ~ '-' ~ kube_rpm_release ~ '.aarch64'
+  ansible.builtin.import_tasks: ../../common/tasks/rpm.yml
+
+- name: Valider le CRI démarré par le rôle containerd, après installation de cri-tools
+  ansible.builtin.import_tasks: ../../common/tasks/cri.yml
 
 - name: Activer kubelet pour le prochain démarrage sans l'exécuter avant kubeadm
   ansible.builtin.systemd:

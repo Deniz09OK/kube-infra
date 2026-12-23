@@ -1,0 +1,13 @@
+---
+- name: Exiger une phase explicite pour un seul nœud local du groupe attendu
+  ansible.builtin.assert:
+    that:
+      - ansible_play_hosts_all | length == 1
+      - ansible_connection == 'local'
+      - not ansible_check_mode
+      - ansible_skip_tags | length == 0
+      - ansible_run_tags | length == 1
+      - ansible_run_tags[0] in ['prepare', 'control-plane', 'join-token', 'worker']
+      - ansible_run_tags[0] not in ['control-plane', 'join-token'] or inventory_hostname in groups.control_plane
+      - ansible_run_tags[0] != 'worker' or inventory_hostname in groups.workers
+    fail_msg: Utiliser une session locale ec2-user et --limit NOM --tags PHASE, sans --check ni --skip-tags.

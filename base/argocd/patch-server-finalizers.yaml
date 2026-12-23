@@ -1,0 +1,10 @@
+# Upstream #26009: création d'un Job depuis un CronJob avec blockOwnerDeletion.
+# Aucun CronJob/Workflow ni action nécessitant ce droit dans le périmètre rendu SEC-65.
+- op: test
+  path: /rules/1
+  value:
+    apiGroups: ['*']
+    resources: ['*/finalizers']
+    verbs: [update]
+- op: remove
+  path: /rules/1

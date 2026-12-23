@@ -18,6 +18,12 @@
       - /var/lib/etcd/member
       - /var/lib/kubelet/config.yaml
 
+- name: Vérifier les RPM avant toute initialisation ou reprise
+  ansible.builtin.import_tasks: ../../common/tasks/rpm.yml
+
+- name: Vérifier le CRI avant toute initialisation ou reprise
+  ansible.builtin.import_tasks: ../../common/tasks/cri.yml
+
 - name: Vérifier la forme du SAN IP public optionnel
   vars:
     octet: '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
@@ -43,6 +49,7 @@
 
     - name: Initialiser ou s'arrêter pour diagnostic manuel
       ansible.builtin.command: kubeadm init --config /run/kube-sec65-init.yml --skip-token-print
+      changed_when: true
       no_log: true
 
     - name: Supprimer la configuration temporaire non secrète
@@ -50,20 +57,7 @@
         path: /run/kube-sec65-init.yml
         state: absent
 
-    - name: Télécharger le manifeste Calico épinglé et vérifier son empreinte
-      ansible.builtin.get_url:
-        url: "{{ calico_manifest_url }}"
-        checksum: "{{ calico_manifest_checksum }}"
-        dest: /run/kube-sec65-calico.yml
-        mode: "0644"
-
-    - name: Déployer Calico après le démarrage de l'API
-      ansible.builtin.command:
-        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, apply, --server-side, -f, /run/kube-sec65-calico.yml]
-      register: control_plane_calico_deploy
-      changed_when: "'serverside-applied' in control_plane_calico_deploy.stdout"
-
-- name: Contrôler que l'API locale répond à readyz
+- name: Contrôler que l'API répond à readyz
   ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=8s get --raw=/readyz
   changed_when: false
 
@@ -73,15 +67,53 @@
   changed_when: false
   when: kube_api_public_san | length > 0
 
+- name: Exiger les objets créés par les dernières phases de kubeadm init
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, -n, "{{ item.namespace }}", get, "{{ item.resource }}"]
+  loop:
+    - {namespace: kube-public, resource: configmap/cluster-info}
+    - {namespace: kube-system, resource: deployment/coredns}
+    - {namespace: kube-system, resource: daemonset/kube-proxy}
+  changed_when: false
+
+- name: Converger Calico aussi après interruption, sans réexécuter kubeadm init
+  when: "'control-plane' in ansible_run_tags"
+  block:
+    - name: Réserver un fichier local pour le manifeste Calico
+      ansible.builtin.tempfile:
+        state: file
+        prefix: kube-sec65-calico-
+      register: kube_calico_manifest
+
+    - name: Télécharger le manifeste Calico épinglé et vérifier son empreinte
+      ansible.builtin.get_url:
+        url: "{{ calico_manifest_url }}"
+        checksum: "{{ calico_manifest_checksum }}"
+        dest: "{{ kube_calico_manifest.path }}"
+        mode: "0644"
+
+    - name: Appliquer Calico sans forcer les conflits
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, apply, --server-side, -f, "{{ kube_calico_manifest.path }}"]
+      register: control_plane_calico_deploy
+      changed_when: "'serverside-applied' in control_plane_calico_deploy.stdout"
+  always:
+    - name: Supprimer le manifeste temporaire Calico
+      ansible.builtin.file:
+        path: "{{ kube_calico_manifest.path }}"
+        state: absent
+      when: kube_calico_manifest.path is defined
+
+- name: Prouver la convergence de Calico à partir des objets actifs
+  ansible.builtin.import_tasks: calico-ready.yml
+
 - name: Vérifier le control plane, y compris son état Ready
   ansible.builtin.import_tasks: ../../common/tasks/node-health.yml
   vars:
     kube_health_kubeconfig: /etc/kubernetes/admin.conf
 
-- name: Autoriser les workloads seulement pendant un premier démarrage réussi
-  ansible.builtin.command:
-    argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, taint, nodes, "{{ inventory_hostname }}", 'node-role.kubernetes.io/control-plane-']
-  when: kube_existing_paths | length == 0 and kube_control_plane_allow_workloads | bool
+- name: Converger le taint en phase control-plane et prouver son état final pour les deux phases
+  ansible.builtin.import_tasks: taint-ready.yml
 
 - name: Créer un jeton court uniquement sur demande, depuis un control plane sain
   ansible.builtin.import_tasks: join-token.yml

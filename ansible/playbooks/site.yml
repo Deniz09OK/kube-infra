@@ -5,16 +5,7 @@
   any_errors_fatal: true
   pre_tasks:
     - name: Exiger une phase explicite et un seul nœud local
-      ansible.builtin.assert:
-        that:
-          - ansible_play_hosts_all | length == 1
-          - ansible_connection == 'local'
-          - not ansible_check_mode
-          - ansible_run_tags | length == 1
-          - ansible_run_tags[0] in ['prepare', 'control-plane', 'join-token', 'worker']
-          - ansible_run_tags[0] not in ['control-plane', 'join-token'] or inventory_hostname in groups.control_plane
-          - ansible_run_tags[0] != 'worker' or inventory_hostname in groups.workers
-        fail_msg: Utiliser une session locale ec2-user et --limit NOM --tags PHASE, sans --check.
+      ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
       tags: always
 
     - name: Lire l'identité et les facts de la VM sans élévation
@@ -22,22 +13,7 @@
       tags: always
 
     - name: Vérifier OS, identité et adresses avant toute modification
-      vars:
-        private_prefix: '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)'
-      ansible.builtin.assert:
-        that:
-          - ansible_facts.distribution == 'Amazon'
-          - ansible_facts.distribution_major_version == '2023'
-          - ansible_facts.architecture == 'aarch64'
-          - ansible_facts.user_id == ansible_user and ansible_user == 'ec2-user'
-          - inventory_hostname is match('^[a-z0-9][a-z0-9-]*$')
-          - kube_node_private_ip in ansible_facts.all_ipv4_addresses
-          - kube_node_private_ip is match(private_prefix)
-          - groups.control_plane | length == 1
-          - kube_api_private_ip == hostvars[groups.control_plane[0]].kube_node_private_ip
-          - kube_api_private_ip is match(private_prefix)
-          - kube_control_plane_endpoint == kube_api_private_ip ~ ':6443'
-          - kube_bootstrap_token_file == '/run/kube-sec65.token'
+      ansible.builtin.import_tasks: ../roles/common/tasks/identity.yml
       tags: always
 
     - name: Chercher les traces d'une initialisation présente ou interrompue
@@ -73,10 +49,8 @@
       tags: always
 
   tasks:
-    - name: Refuser toute préparation par-dessus un état de cluster
-      ansible.builtin.assert:
-        that: kube_existing_paths | length == 0
-        fail_msg: "État Kubernetes présent : {{ kube_existing_paths }}. Examiner le runbook, aucun reset automatique."
+    - name: Vérifier que la préparation est autorisée
+      ansible.builtin.import_tasks: ../roles/common/tasks/prepare-state.yml
       tags: prepare
 
     - name: Préparer le système, le runtime et les RPM
@@ -92,12 +66,16 @@
 
     - name: Initialiser ou vérifier le control plane
       become: true
-      ansible.builtin.import_role:
-        name: control_plane
       tags: [control-plane, join-token]
+      block:
+        - name: Exécuter la phase control-plane ou join-token
+          ansible.builtin.include_role:
+            name: control_plane
 
     - name: Joindre ou vérifier un worker
       become: true
-      ansible.builtin.import_role:
-        name: workers
       tags: worker
+      block:
+        - name: Exécuter la phase worker
+          ansible.builtin.include_role:
+            name: workers

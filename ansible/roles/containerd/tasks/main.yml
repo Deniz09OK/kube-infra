@@ -35,7 +35,7 @@
     state: started
     enabled: true
 
-- name: Valider les paramètres CRI effectifs retenus par containerd
+- name: Valider le TOML sur disque (le service CRI est vérifié séparément)
   ansible.builtin.command: containerd --config /etc/containerd/config.toml config dump
   register: containerd_config_dump
   changed_when: false

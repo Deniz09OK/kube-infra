@@ -10,6 +10,12 @@ resources:
   - namespace.yaml
   - install.yaml
 patches:
+  - path: patch-server-finalizers.yaml
+    target:
+      group: rbac.authorization.k8s.io
+      version: v1
+      kind: ClusterRole
+      name: argocd-server
   - path: patch-argocd-cm.yaml
   - path: patch-resources.yaml
     target:

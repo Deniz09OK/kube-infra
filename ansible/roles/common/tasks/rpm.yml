@@ -1,0 +1,10 @@
+---
+- name: Exiger exactement les RPM Kubernetes du plan (epoch, version, release et architecture)
+  ansible.builtin.command:
+    argv: [rpm, -q, --queryformat, '%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}\n', "{{ item }}"]
+  loop: [kubeadm, kubelet, kubectl]
+  register: kube_installed_rpm
+  changed_when: false
+  failed_when: >-
+    kube_installed_rpm.rc != 0 or
+    kube_installed_rpm.stdout_lines != ['0:' ~ kube_version ~ '-' ~ kube_rpm_release ~ '.aarch64']

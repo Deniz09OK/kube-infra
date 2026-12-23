@@ -1,0 +1,19 @@
+---
+- name: Vérifier OS, identité, adresses et chemins du plan avant toute modification
+  vars:
+    private_prefix: '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)'
+  ansible.builtin.assert:
+    that:
+      - ansible_facts.distribution == 'Amazon'
+      - ansible_facts.distribution_major_version == '2023'
+      - ansible_facts.architecture == 'aarch64'
+      - ansible_facts.user_id == ansible_user and ansible_user == 'ec2-user'
+      - inventory_hostname is match('^[a-z0-9][a-z0-9-]*$')
+      - kube_node_private_ip in ansible_facts.all_ipv4_addresses
+      - kube_node_private_ip is match(private_prefix)
+      - groups.control_plane | length == 1
+      - kube_api_private_ip == hostvars[groups.control_plane[0]].kube_node_private_ip
+      - kube_api_private_ip is match(private_prefix)
+      - kube_control_plane_endpoint == kube_api_private_ip ~ ':6443'
+      - kube_cri_socket == 'unix:///run/containerd/containerd.sock'
+      - kube_bootstrap_token_file == '/run/kube-sec65.token'

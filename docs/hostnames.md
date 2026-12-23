@@ -88,9 +88,9 @@ Attention : les certificats Let's Encrypt sont lies aux noms. Changer de suffixe
 # Resolution DNS depuis l'exterieur
 nslookup whoami.63.188.247.207.sslip.io        # -> 63.188.247.207
 
-# Hosts rendus (meme image qu'ArgoCD)
+# Hosts rendus avec l'image Argo CD SEC-65 et la version Kubernetes cible
 docker run --rm -v "$PWD:/work" -w /work --entrypoint kustomize \
-  quay.io/argoproj/argocd:v3.5.6 build --enable-helm base | grep -E "host:|sslip"
+  quay.io/argoproj/argocd:v3.6.7 build --enable-helm --helm-kube-version 1.37.4 base | grep -E "host:|sslip"
 
 # Routage par Traefik : un Ingress avec ce host repond (le service sinon : 404 de Traefik)
 curl -i http://whoami.63.188.247.207.sslip.io

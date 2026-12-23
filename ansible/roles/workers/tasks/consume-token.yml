@@ -1,0 +1,103 @@
+---
+- name: Exiger un jeton temporaire standard réservé à root
+  ansible.builtin.assert:
+    that:
+      - kube_token_parent.stat.isdir | default(false)
+      - kube_token_parent.stat.uid == 0
+      - kube_token_parent.stat.gid == 0
+      - kube_token_parent.stat.mode == '0755'
+      - kube_token_file.stat.exists
+      - kube_token_file.stat.isreg
+      - kube_token_file.stat.uid == 0
+      - kube_token_file.stat.gid == 0
+      - kube_token_file.stat.mode == '0600'
+      - kube_token_file.stat.nlink == 1
+      - kube_token_file.stat.size in [23, 24]
+    fail_msg: Attendu un fichier ordinaire root:root 0600 sans lien dans /run, transmis par un canal confidentiel approuvé.
+
+- name: Lire le jeton du fichier autorisé
+  ansible.builtin.slurp:
+    src: "{{ kube_bootstrap_token_file }}"
+  register: kube_join_token_input
+  no_log: true
+
+- name: Valider le format du jeton sans l'afficher
+  ansible.builtin.assert:
+    that: kube_join_token_input.content | b64decode is match('^[a-z0-9]{6}\.[a-z0-9]{16}\n?\Z')
+  no_log: true
+
+- name: Joindre le worker sans mettre le jeton dans un argument, un cache ou une sortie
+  block:
+    - name: Exiger l'empreinte publique de la CA fournie séparément
+      ansible.builtin.assert:
+        that: kube_discovery_ca_hash | default('') is match('^sha256:[0-9a-f]{64}$')
+        fail_msg: Fournir kube_discovery_ca_hash vérifié depuis le control plane avant le join.
+
+    - name: Vérifier les RPM avant le join
+      ansible.builtin.import_tasks: ../../common/tasks/rpm.yml
+
+    - name: Vérifier le CRI avant le join
+      ansible.builtin.import_tasks: ../../common/tasks/cri.yml
+
+    - name: Vérifier l'accès TCP à l'API privée avant le join
+      ansible.builtin.wait_for:
+        host: "{{ kube_control_plane_endpoint.split(':')[0] }}"
+        port: "{{ kube_control_plane_endpoint.split(':')[1] | int }}"
+        timeout: 15
+
+    - name: Réserver un fichier privé sur le tmpfs
+      ansible.builtin.tempfile:
+        state: file
+        path: "{{ kube_bootstrap_token_file | dirname }}"
+        prefix: kube-sec65-join-
+      register: kube_join_config_file
+
+    - name: Écrire la configuration sensible et la valider
+      ansible.builtin.template:
+        src: kubeadm-join.yml.j2
+        dest: "{{ kube_join_config_file.path }}"
+        # Le fichier existe déjà et appartient au processus du rôle (root en exécution SSM).
+        mode: "0600"
+        validate: kubeadm config validate --config %s
+      no_log: true
+      diff: false
+
+    - name: Joindre avec validation de la CA et arrêter en cas d'échec
+      ansible.builtin.command:
+        argv: [kubeadm, join, --config, "{{ kube_join_config_file.path }}"]
+      changed_when: true
+      no_log: true
+
+  always:
+    - name: Effacer le jeton si le chemin désigne encore le fichier accepté
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import os, sys
+            path, dev, ino = sys.argv[1:]
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                sys.exit(0)
+            if (st.st_dev, st.st_ino) != (int(dev), int(ino)) or st.st_nlink != 1:
+                sys.exit('Le chemin du jeton a changé : conserver et examiner sans suivre de lien.')
+            os.unlink(path)
+          - "{{ kube_bootstrap_token_file }}"
+          - "{{ kube_token_file.stat.dev }}"
+          - "{{ kube_token_file.stat.inode }}"
+      register: kube_token_cleanup
+      failed_when: false
+      changed_when: true
+
+    - name: Effacer sans récursion la configuration temporaire même après échec
+      ansible.builtin.command:  # noqa command-instead-of-module
+        argv: [rm, -f, --, "{{ kube_join_config_file.path }}"]
+      when: kube_join_config_file.path is defined
+      changed_when: true
+
+    - name: Exiger que le nettoyage du jeton ait réussi
+      ansible.builtin.assert:
+        that: kube_token_cleanup.rc | default(1) == 0
+        fail_msg: Nettoyage du jeton impossible ; contrôler manuellement le chemin sans suivre de lien.

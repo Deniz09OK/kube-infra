@@ -1,4 +1,21 @@
 ---
+- name: Rechercher des configurations de join laissées par un arrêt brutal de SSM
+  ansible.builtin.find:
+    paths: /run
+    patterns: kube-sec65-join-*
+    file_type: any
+    hidden: true
+    recurse: false
+    follow: false
+  register: kube_interrupted_join
+
+- name: Refuser une reprise tant qu'une configuration de join subsiste
+  ansible.builtin.assert:
+    that:
+      - kube_interrupted_join.skipped_paths | default({}) | length == 0
+      - kube_interrupted_join.matched == 0
+    fail_msg: Arrêter et suivre le runbook de reprise SSM ; aucun nettoyage ou reset automatique.
+
 - name: Refuser un état partiel ou des marqueurs de control plane sur un worker
   ansible.builtin.assert:
     that: >-
@@ -12,6 +29,7 @@
       - /etc/kubernetes/pki/ca.crt
       - /var/lib/kubelet/config.yaml
       - /var/lib/kubelet/kubeadm-flags.env
+      - /var/lib/kubelet/pki/kubelet-client-current.pem
     kube_forbidden_worker_paths:
       - /etc/kubernetes/admin.conf
       - /etc/kubernetes/super-admin.conf
@@ -24,8 +42,14 @@
       - /var/lib/etcd/member
 
 - name: Joindre exclusivement un worker sans trace de cluster
-  ansible.builtin.import_tasks: join.yml
+  ansible.builtin.include_tasks: join.yml
   when: kube_existing_paths | length == 0
+
+- name: Revalider le runtime d'un worker qui a déjà des marqueurs de join
+  when: kube_existing_paths | length > 0
+  block:
+    - ansible.builtin.import_tasks: ../../common/tasks/rpm.yml
+    - ansible.builtin.import_tasks: ../../common/tasks/cri.yml
 
 - name: Vérifier le worker sans le réinitialiser s'il existe déjà
   ansible.builtin.import_tasks: ../../common/tasks/node-health.yml

@@ -20,4 +20,6 @@ spec:
   syncPolicy:
     syncOptions:
       - CreateNamespace=true
+      # En v3.6.7, Argo force les conflits SSA. Préflight sans force obligatoire (voir SEC-65-findings).
       - ServerSideApply=true
+      - ClientSideApplyMigration=false

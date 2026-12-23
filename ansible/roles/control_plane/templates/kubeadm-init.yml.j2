@@ -2,7 +2,8 @@
 apiVersion: kubeadm.k8s.io/v1beta4
 kind: InitConfiguration
 bootstrapTokens:
-  - ttl: 10m
+  # kubeadm initialise le RBAC et cluster-info sans fournir de jeton utilisable avant convergence.
+  - ttl: -24h
 localAPIEndpoint:
   advertiseAddress: "{{ kube_node_private_ip }}"
   bindPort: 6443

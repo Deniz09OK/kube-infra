@@ -11,7 +11,8 @@ kube_api_public_san: ""
 kube_cri_socket: unix:///run/containerd/containerd.sock
 kube_bootstrap_token_file: /run/kube-sec65.token
 pod_network_cidr: 192.168.0.0/16
-calico_manifest_url: https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml
+calico_version: v3.33.1
+calico_manifest_url: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/calico.yaml"
 calico_manifest_checksum: sha256:3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495
 containerd_pause_image: registry.k8s.io/pause:3.10.1
 kube_control_plane_allow_workloads: true

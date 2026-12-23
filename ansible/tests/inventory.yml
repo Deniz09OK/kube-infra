@@ -1,0 +1,13 @@
+---
+all:
+  children:
+    k8s_cluster:
+      vars:
+        ansible_connection: local
+      children:
+        control_plane:
+          hosts:
+            fixture-cp:
+        workers:
+          hosts:
+            fixture-worker:

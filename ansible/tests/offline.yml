@@ -51,7 +51,7 @@
           ansible.builtin.assert:
             that:
               - init_docs[0].localAPIEndpoint.advertiseAddress == kube_api_private_ip
-              - init_docs[0].bootstrapTokens[0].ttl == '10m'
+              - init_docs[0].bootstrapTokens[0].ttl == '-24h'
               - init_docs[1].controlPlaneEndpoint == '10.77.0.10:6443'
               - init_docs[1].apiServer.certSANs == ['localhost', '10.77.0.10', '192.0.2.10']
               - init_docs[2].cgroupDriver == 'systemd'
@@ -65,9 +65,12 @@
           register: runtime_dump
           changed_when: false
 
-        - name: Vérifier les réglages effectifs du runtime
+        - name: Vérifier le fichier attendu par le garde-fou et les réglages TOML hors ligne
           ansible.builtin.assert:
             that:
+              - >-
+                lookup('ansible.builtin.file', fixture_dir.path ~ '/containerd.toml', rstrip=false) ==
+                lookup('ansible.builtin.template', playbook_dir ~ '/../roles/containerd/templates/config.toml.j2')
               - runtime_dump.stdout is match('^version = [34]\n')
               - "\"SystemdCgroup = true\" in runtime_dump.stdout"
               - "\"sandbox = '\" ~ containerd_pause_image ~ \"'\" in runtime_dump.stdout"

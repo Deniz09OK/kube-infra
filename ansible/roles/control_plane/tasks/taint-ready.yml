@@ -1,0 +1,46 @@
+---
+- name: Contrôler le taint du nœud selon le plan, sans écriture en phase join-token
+  vars:
+    cp_taint: node-role.kubernetes.io/control-plane
+    cp_get_node: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, get, node, "{{ inventory_hostname }}", -o, json]
+  block:
+    - name: Lire le taint courant avant une éventuelle suppression
+      ansible.builtin.command:
+        argv: "{{ cp_get_node }}"
+      register: kube_cp_before_taint
+      changed_when: false
+      when: "'control-plane' in ansible_run_tags"
+
+    - name: Retirer le taint de control plane s'il est encore présent et que le plan l'autorise
+      vars:
+        node_taints: "{{ (kube_cp_before_taint.stdout | from_json).spec.taints | default([]) }}"
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, taint, node, "{{ inventory_hostname }}", "{{ cp_taint }}-"]
+      changed_when: true
+      when:
+        - "'control-plane' in ansible_run_tags and kube_control_plane_allow_workloads | bool"
+        - node_taints | selectattr('key', 'equalto', cp_taint) | length > 0
+
+    - name: Rétablir NoSchedule s'il manque quand le plan interdit les workloads
+      vars:
+        node_taints: "{{ (kube_cp_before_taint.stdout | from_json).spec.taints | default([]) }}"
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, taint, node, "{{ inventory_hostname }}", "{{ cp_taint }}:NoSchedule"]
+      changed_when: true
+      when:
+        - "'control-plane' in ansible_run_tags and not kube_control_plane_allow_workloads | bool"
+        - node_taints | selectattr('key', 'equalto', cp_taint) | length == 0
+
+    - name: Relire le nœud après convergence ou en vérification seule
+      ansible.builtin.command:
+        argv: "{{ cp_get_node }}"
+      register: kube_cp_after_taint
+      changed_when: false
+
+    - name: Exiger la politique de taint finale avant tout jeton
+      vars:
+        node_taints: "{{ (kube_cp_after_taint.stdout | from_json).spec.taints | default([]) }}"
+        cp_effects: "{{ node_taints | selectattr('key', 'equalto', cp_taint) | map(attribute='effect') | list }}"
+      ansible.builtin.assert:
+        that: cp_effects == ([] if kube_control_plane_allow_workloads | bool else ['NoSchedule'])
+        fail_msg: Le taint du control plane diverge du plan. Pas de jeton ni de reset automatique.

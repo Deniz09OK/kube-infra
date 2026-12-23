@@ -68,9 +68,9 @@ kubectl -n argocd get application kube-infra   # Synced / Healthy
 curl -i http://<IP publique kube-1>        # 404 page not found (repondu par Traefik)
 ```
 
-Rendu local identique a ArgoCD (meme image, donc memes kustomize et helm) :
+Rendu local avec les binaires de l'image Argo CD SEC-65 ; `base/traefik` seul ne fait pas les remplacements de `base` :
 
 ```bash
 docker run --rm -v "$PWD:/work" -w /work --entrypoint kustomize \
-  quay.io/argoproj/argocd:v3.5.6 build --enable-helm base/traefik
+  quay.io/argoproj/argocd:v3.6.7 build --enable-helm --helm-kube-version 1.37.4 base/traefik
 ```
