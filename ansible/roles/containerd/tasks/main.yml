@@ -1,46 +1,16 @@
 ---
-- name: Installer les dépendances pour containerd
-  ansible.builtin.apt:
-    name:
-      - apt-transport-https
-      - ca-certificates
-      - curl
-      - gnupg
-      - lsb-release
+- name: Installer containerd 2.x depuis les dépôts Amazon Linux 2023 déjà approuvés
+  ansible.builtin.dnf:
+    name: ['containerd >= 2.0', 'containerd < 3.0']
     state: present
-    update_cache: true
-
-- name: Créer le répertoire de keyring pour Docker/Containerd
-  ansible.builtin.file:
-    path: /etc/apt/keyrings
-    state: directory
-    mode: "0755"
-
-- name: Ajouter la clé GPG officielle Docker
-  ansible.builtin.shell:
-    cmd: >-
-      set -o pipefail &&
-      curl -fsSL "https://download.docker.com/linux/{{ kube_os_distro }}/gpg" |
-      gpg --dearmor -o /etc/apt/keyrings/docker.gpg &&
-      chmod a+r /etc/apt/keyrings/docker.gpg
-    creates: /etc/apt/keyrings/docker.gpg
-    executable: /bin/bash
-
-- name: Ajouter le dépôt stable Docker/Containerd
-  ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/docker.list
-    mode: "0644"
-    content: >-
-      deb [arch={{ kube_os_arch }} signed-by=/etc/apt/keyrings/docker.gpg]
-      https://download.docker.com/linux/{{ kube_os_distro }}
-      {{ ansible_distribution_release }} stable
+    disable_gpg_check: false
   notify: Redémarrer containerd
 
-- name: Installer containerd.io
-  ansible.builtin.apt:
-    name: containerd.io
-    state: present
-    update_cache: true
+- name: Contrôler que le binaire installé utilise le schéma containerd 2.x
+  ansible.builtin.command: containerd --version
+  register: containerd_version
+  changed_when: false
+  failed_when: containerd_version.rc != 0 or containerd_version.stdout is not search(' v2\.')
 
 - name: Créer le dossier de configuration containerd
   ansible.builtin.file:
@@ -48,15 +18,28 @@
     state: directory
     mode: "0755"
 
-- name: Déployer la configuration personnalisée containerd (SystemdCgroup = true)
+- name: Déployer la configuration CRI v3 après validation par le binaire installé
   ansible.builtin.template:
     src: config.toml.j2
     dest: /etc/containerd/config.toml
     mode: "0644"
+    validate: containerd --config %s config dump
   notify: Redémarrer containerd
+
+- name: Appliquer les changements containerd avant de vérifier le service
+  ansible.builtin.meta: flush_handlers
 
 - name: S'assurer que containerd est démarré et activé au démarrage
   ansible.builtin.systemd:
     name: containerd
     state: started
     enabled: true
+
+- name: Valider les paramètres CRI effectifs retenus par containerd
+  ansible.builtin.command: containerd --config /etc/containerd/config.toml config dump
+  register: containerd_config_dump
+  changed_when: false
+  failed_when: >-
+    containerd_config_dump.rc != 0 or
+    containerd_config_dump.stdout is not search('SystemdCgroup = true') or
+    containerd_pause_image not in containerd_config_dump.stdout

@@ -1,42 +1,47 @@
 ---
-- name: Créer le répertoire keyring pour Kubernetes
-  ansible.builtin.file:
-    path: /etc/apt/keyrings
-    state: directory
-    mode: "0755"
-
-- name: Télécharger la clé GPG du dépôt Kubernetes
-  ansible.builtin.shell:
-    cmd: >-
-      set -o pipefail &&
-      curl -fsSL "https://pkgs.k8s.io/core:/stable:/v{{ kube_version }}/deb/Release.key" |
-      gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg &&
-      chmod a+r /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-    creates: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
-    executable: /bin/bash
-
-- name: Ajouter le dépôt APT Kubernetes
-  ansible.builtin.copy:
-    dest: /etc/apt/sources.list.d/kubernetes.list
+- name: Télécharger la clé publiée pour le dépôt Kubernetes 1.37 avec son empreinte épinglée
+  ansible.builtin.get_url:
+    url: "https://pkgs.k8s.io/core:/stable:/v{{ kube_version.split('.')[:2] | join('.') }}/rpm/repodata/repomd.xml.key"
+    dest: /etc/pki/rpm-gpg/RPM-GPG-KEY-kubernetes
+    checksum: sha256:63eefeef53f8cdf335fea58407ddfc47b2405eefb470f22ea157f7f1c0822f53
+    owner: root
+    group: root
     mode: "0644"
-    content: >-
-      deb [arch={{ kube_os_arch }} signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg]
-      https://pkgs.k8s.io/core:/stable:/v{{ kube_version }}/deb/ /
 
-- name: Installer kubelet, kubeadm et kubectl
-  ansible.builtin.apt:
+- name: Configurer le dépôt RPM Kubernetes officiel avec vérification des paquets et métadonnées
+  vars:
+    kube_series: "{{ kube_version.split('.')[:2] | join('.') }}"
+    kube_rpm_repo: "https://pkgs.k8s.io/core:/stable:/v{{ kube_series }}/rpm"
+  ansible.builtin.yum_repository:
+    name: kubernetes
+    description: Kubernetes v{{ kube_series }}
+    baseurl: "{{ kube_rpm_repo }}/"
+    enabled: true
+    gpgcheck: true
+    repo_gpgcheck: true
+    sslverify: true
+    gpgkey: file:///etc/pki/rpm-gpg/RPM-GPG-KEY-kubernetes
+    includepkgs: [kubeadm, kubelet, kubectl, cri-tools, kubernetes-cni]
+
+- name: Installer exactement les RPM Kubernetes ARM64 demandés
+  ansible.builtin.dnf:
     name:
-      - kubelet
-      - kubeadm
-      - kubectl
+      - "kubeadm-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
+      - "kubelet-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
+      - "kubectl-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
     state: present
-    update_cache: true
+    allow_downgrade: false
+    disable_gpg_check: false
 
-- name: Maintenir les versions des packages Kubernetes (apt-mark hold)
-  ansible.builtin.dpkg_selections:
-    name: "{{ item }}"
-    selection: hold
-  loop:
-    - kubelet
-    - kubeadm
-    - kubectl
+- name: Vérifier les NEVRA des outils après DNF (y compris si une version plus récente est déjà présente)
+  ansible.builtin.command:
+    argv: [rpm, -q, --queryformat, '%{VERSION}-%{RELEASE}.%{ARCH}', "{{ item }}"]
+  loop: [kubeadm, kubelet, kubectl]
+  register: kube_installed_rpm
+  changed_when: false
+  failed_when: kube_installed_rpm.rc != 0 or kube_installed_rpm.stdout != kube_version ~ '-' ~ kube_rpm_release ~ '.aarch64'
+
+- name: Activer kubelet pour le prochain démarrage sans l'exécuter avant kubeadm
+  ansible.builtin.systemd:
+    name: kubelet
+    enabled: true

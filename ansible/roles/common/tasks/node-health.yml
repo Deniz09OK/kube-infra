@@ -1,0 +1,33 @@
+---
+- name: Lire l'URL de l'API dans le kubeconfig sans exposer de secrets
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ kube_health_kubeconfig }}"
+      - config
+      - view
+      - --minify
+      - '-o=jsonpath={.clusters[0].cluster.server}'
+  register: kube_health_server
+  changed_when: false
+  failed_when: kube_health_server.rc != 0 or kube_health_server.stdout != 'https://' ~ kube_control_plane_endpoint
+
+- name: Vérifier que le kubelet est actif
+  ansible.builtin.command: systemctl is-active --quiet kubelet
+  changed_when: false
+
+- name: Confirmer le nœud Ready avec la version et l'IP privée attendues
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - "--kubeconfig={{ kube_health_kubeconfig }}"
+      - --request-timeout=8s
+      - get
+      - node
+      - "{{ inventory_hostname }}"
+      - '-o=jsonpath={.status.nodeInfo.kubeletVersion}{" "}{.status.addresses[?(@.type=="InternalIP")].address}{" "}{.status.conditions[?(@.type=="Ready")].status}'
+  register: kube_health_node
+  changed_when: false
+  until: kube_health_node.rc == 0 and kube_health_node.stdout.split() == ['v' ~ kube_version, kube_node_private_ip, 'True']
+  retries: 30
+  delay: 10

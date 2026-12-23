@@ -1,29 +1,103 @@
 ---
-- name: Prérequis système pour Kubernetes
+- name: Reconstruire un seul nœud depuis sa session SSM locale
   hosts: k8s_cluster
-  become: true
-  gather_facts: true
-  roles:
-    - prerequisites
-
-- name: Installation de containerd et Kubernetes
-  hosts: k8s_cluster
-  become: true
   gather_facts: false
-  roles:
-    - containerd
-    - kubernetes
+  any_errors_fatal: true
+  pre_tasks:
+    - name: Exiger une phase explicite et un seul nœud local
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all | length == 1
+          - ansible_connection == 'local'
+          - not ansible_check_mode
+          - ansible_run_tags | length == 1
+          - ansible_run_tags[0] in ['prepare', 'control-plane', 'join-token', 'worker']
+          - ansible_run_tags[0] not in ['control-plane', 'join-token'] or inventory_hostname in groups.control_plane
+          - ansible_run_tags[0] != 'worker' or inventory_hostname in groups.workers
+        fail_msg: Utiliser une session locale ec2-user et --limit NOM --tags PHASE, sans --check.
+      tags: always
 
-- name: Initialisation du control plane
-  hosts: control_plane
-  become: true
-  gather_facts: false
-  roles:
-    - control_plane
+    - name: Lire l'identité et les facts de la VM sans élévation
+      ansible.builtin.setup:
+      tags: always
 
-- name: Rattachement des workers au cluster
-  hosts: workers
-  become: true
-  gather_facts: false
-  roles:
-    - workers
+    - name: Vérifier OS, identité et adresses avant toute modification
+      vars:
+        private_prefix: '^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.)'
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Amazon'
+          - ansible_facts.distribution_major_version == '2023'
+          - ansible_facts.architecture == 'aarch64'
+          - ansible_facts.user_id == ansible_user and ansible_user == 'ec2-user'
+          - inventory_hostname is match('^[a-z0-9][a-z0-9-]*$')
+          - kube_node_private_ip in ansible_facts.all_ipv4_addresses
+          - kube_node_private_ip is match(private_prefix)
+          - groups.control_plane | length == 1
+          - kube_api_private_ip == hostvars[groups.control_plane[0]].kube_node_private_ip
+          - kube_api_private_ip is match(private_prefix)
+          - kube_control_plane_endpoint == kube_api_private_ip ~ ':6443'
+          - kube_bootstrap_token_file == '/run/kube-sec65.token'
+      tags: always
+
+    - name: Chercher les traces d'une initialisation présente ou interrompue
+      become: true
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - /etc/kubernetes/admin.conf
+        - /etc/kubernetes/super-admin.conf
+        - /etc/kubernetes/kubelet.conf
+        - /etc/kubernetes/bootstrap-kubelet.conf
+        - /etc/kubernetes/manifests/kube-apiserver.yaml
+        - /etc/kubernetes/manifests/kube-controller-manager.yaml
+        - /etc/kubernetes/manifests/kube-scheduler.yaml
+        - /etc/kubernetes/manifests/etcd.yaml
+        - /etc/kubernetes/pki/ca.crt
+        - /etc/kubernetes/pki/ca.key
+        - /var/lib/etcd/member
+        - /var/lib/kubelet/config.yaml
+        - /var/lib/kubelet/kubeadm-flags.env
+        - /var/lib/kubelet/pki/kubelet-client-current.pem
+        - /var/lib/cni/networks
+      register: kube_state_markers
+      tags: always
+
+    - name: Classer l'état local sans l'altérer
+      ansible.builtin.set_fact:
+        kube_existing_paths: "{{ kube_state_markers.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      tags: always
+
+  tasks:
+    - name: Refuser toute préparation par-dessus un état de cluster
+      ansible.builtin.assert:
+        that: kube_existing_paths | length == 0
+        fail_msg: "État Kubernetes présent : {{ kube_existing_paths }}. Examiner le runbook, aucun reset automatique."
+      tags: prepare
+
+    - name: Préparer le système, le runtime et les RPM
+      become: true
+      tags: prepare
+      block:
+        - ansible.builtin.import_role:
+            name: prerequisites
+        - ansible.builtin.import_role:
+            name: containerd
+        - ansible.builtin.import_role:
+            name: kubernetes
+
+    - name: Initialiser ou vérifier le control plane
+      become: true
+      ansible.builtin.import_role:
+        name: control_plane
+      tags: [control-plane, join-token]
+
+    - name: Joindre ou vérifier un worker
+      become: true
+      ansible.builtin.import_role:
+        name: workers
+      tags: worker

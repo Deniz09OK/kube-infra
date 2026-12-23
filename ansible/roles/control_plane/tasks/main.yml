@@ -1,80 +1,88 @@
 ---
-- name: Récupérer l'IP publique du control plane via IMDSv2 (vide si absente)
-  ansible.builtin.shell:
-    cmd: >-
-      set -o pipefail &&
-      TOKEN=$(curl -fsS --max-time 3 -X PUT http://169.254.169.254/latest/api/token
-      -H "X-aws-ec2-metadata-token-ttl-seconds: 60") &&
-      curl -fsS --max-time 3 -H "X-aws-ec2-metadata-token: $TOKEN"
-      http://169.254.169.254/latest/meta-data/public-ipv4
-    executable: /bin/bash
-  register: control_plane_public_ip
-  changed_when: false
-  failed_when: false
-  check_mode: false
+- name: Refuser un control plane partiel ou un démarrage pendant la phase join-token
+  ansible.builtin.assert:
+    that: >-
+      (kube_existing_paths | length == 0 and 'control-plane' in ansible_run_tags) or
+      (kube_required_cp_paths | difference(kube_existing_paths) | length == 0 and
+       '/etc/kubernetes/bootstrap-kubelet.conf' not in kube_existing_paths)
+    fail_msg: "Control plane absent ou partiel : {{ kube_existing_paths }}. Aucun reset automatique."
+  vars:
+    kube_required_cp_paths:
+      - /etc/kubernetes/admin.conf
+      - /etc/kubernetes/kubelet.conf
+      - /etc/kubernetes/manifests/kube-apiserver.yaml
+      - /etc/kubernetes/manifests/kube-controller-manager.yaml
+      - /etc/kubernetes/manifests/kube-scheduler.yaml
+      - /etc/kubernetes/manifests/etcd.yaml
+      - /etc/kubernetes/pki/ca.crt
+      - /var/lib/etcd/member
+      - /var/lib/kubelet/config.yaml
 
-- name: Construire la liste des SAN du certificat de l'API
-  ansible.builtin.set_fact:
-    control_plane_cert_sans: >-
-      {{ ([ansible_host, kube_control_plane_endpoint, control_plane_public_ip.stdout | default('')]
-      + (kube_apiserver_cert_extra_sans | default('') | string).split(','))
-      | map('trim') | reject('equalto', '') | unique | join(',') }}
+- name: Vérifier la forme du SAN IP public optionnel
+  vars:
+    octet: '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+    ipv4: "^{{ octet }}(\\.{{ octet }}){3}$"
+  ansible.builtin.assert:
+    that: kube_api_public_san == '' or kube_api_public_san is match(ipv4)
 
-- name: Initialiser le control plane avec kubeadm
-  ansible.builtin.command:
-    cmd: >-
-      kubeadm init
-      --pod-network-cidr={{ pod_network_cidr }}
-      --control-plane-endpoint="{{ kube_control_plane_endpoint }}"
-      --apiserver-cert-extra-sans="{{ control_plane_cert_sans }}"
-      --upload-certs
-    creates: /etc/kubernetes/admin.conf
-  register: control_plane_kubeadm_init
+- name: Initialiser exclusivement sur un nœud sans trace de cluster
+  when: kube_existing_paths | length == 0
+  block:
+    - name: Signaler le décalage entre le sandbox demandé et le défaut kubeadm
+      ansible.builtin.debug:
+        msg: >-
+          SEC-65 conserve le sandbox CRI {{ containerd_pause_image }} ;
+          kubeadm v1.37.4 référence registry.k8s.io/pause:3.10.2. Aucun preflight n'est ignoré.
 
-- name: Créer le répertoire .kube pour l'utilisateur courant
-  ansible.builtin.file:
-    path: "/home/{{ ansible_user }}/.kube"
-    state: directory
-    owner: "{{ ansible_user }}"
-    group: "{{ ansible_user }}"
-    mode: "0755"
+    - name: Écrire et valider la configuration kubeadm
+      ansible.builtin.template:
+        src: kubeadm-init.yml.j2
+        dest: /run/kube-sec65-init.yml
+        mode: "0600"
+        validate: kubeadm config validate --config %s
 
-- name: Copier l'admin.conf vers le répertoire .kube de l'utilisateur
-  ansible.builtin.copy:
-    src: /etc/kubernetes/admin.conf
-    dest: "/home/{{ ansible_user }}/.kube/config"
-    remote_src: true
-    owner: "{{ ansible_user }}"
-    group: "{{ ansible_user }}"
-    mode: "0600"
+    - name: Initialiser ou s'arrêter pour diagnostic manuel
+      ansible.builtin.command: kubeadm init --config /run/kube-sec65-init.yml --skip-token-print
+      no_log: true
 
-- name: Déployer le plugin CNI Calico
-  become: false
-  ansible.builtin.command:
-    cmd: >-
-      kubectl --kubeconfig=/home/{{ ansible_user }}/.kube/config
-      apply -f {{ calico_manifest_url }}
-  register: control_plane_calico_deploy
-  changed_when: "'created' in control_plane_calico_deploy.stdout or 'configured' in control_plane_calico_deploy.stdout"
+    - name: Supprimer la configuration temporaire non secrète
+      ansible.builtin.file:
+        path: /run/kube-sec65-init.yml
+        state: absent
 
-- name: Autoriser les workloads sur le nœud control plane si activé
-  become: false
-  ansible.builtin.command:
-    cmd: >-
-      kubectl --kubeconfig=/home/{{ ansible_user }}/.kube/config
-      taint nodes {{ ansible_nodename | lower }} node-role.kubernetes.io/control-plane-
-  register: control_plane_taint_removal
-  failed_when: control_plane_taint_removal.rc != 0 and 'not found' not in control_plane_taint_removal.stderr
-  changed_when: control_plane_taint_removal.rc == 0
-  when: kube_control_plane_allow_workloads | bool
+    - name: Télécharger le manifeste Calico épinglé et vérifier son empreinte
+      ansible.builtin.get_url:
+        url: "{{ calico_manifest_url }}"
+        checksum: "{{ calico_manifest_checksum }}"
+        dest: /run/kube-sec65-calico.yml
+        mode: "0644"
 
-- name: Générer la commande de raccordement (join) pour les workers
-  ansible.builtin.command:
-    cmd: kubeadm token create --print-join-command
-  register: control_plane_kubeadm_join_cmd
+    - name: Déployer Calico après le démarrage de l'API
+      ansible.builtin.command:
+        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, apply, --server-side, -f, /run/kube-sec65-calico.yml]
+      register: control_plane_calico_deploy
+      changed_when: "'serverside-applied' in control_plane_calico_deploy.stdout"
+
+- name: Contrôler que l'API locale répond à readyz
+  ansible.builtin.command: kubectl --kubeconfig=/etc/kubernetes/admin.conf --request-timeout=8s get --raw=/readyz
   changed_when: false
 
-- name: Stocker la commande join dans une variable globale
-  ansible.builtin.set_fact:
-    cacheable: true
-    control_plane_node_join_command: "{{ control_plane_kubeadm_join_cmd.stdout }}"
+- name: Vérifier le SAN public dans le certificat existant si demandé (pas de régénération)
+  ansible.builtin.command:
+    argv: [openssl, x509, -in, /etc/kubernetes/pki/apiserver.crt, -noout, -checkip, "{{ kube_api_public_san }}"]
+  changed_when: false
+  when: kube_api_public_san | length > 0
+
+- name: Vérifier le control plane, y compris son état Ready
+  ansible.builtin.import_tasks: ../../common/tasks/node-health.yml
+  vars:
+    kube_health_kubeconfig: /etc/kubernetes/admin.conf
+
+- name: Autoriser les workloads seulement pendant un premier démarrage réussi
+  ansible.builtin.command:
+    argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, taint, nodes, "{{ inventory_hostname }}", 'node-role.kubernetes.io/control-plane-']
+  when: kube_existing_paths | length == 0 and kube_control_plane_allow_workloads | bool
+
+- name: Créer un jeton court uniquement sur demande, depuis un control plane sain
+  ansible.builtin.import_tasks: join-token.yml
+  when: "'join-token' in ansible_run_tags"

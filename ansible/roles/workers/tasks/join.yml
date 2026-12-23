@@ -1,0 +1,74 @@
+---
+- name: Exiger l'empreinte publique de la CA fournie séparément
+  ansible.builtin.assert:
+    that: kube_discovery_ca_hash | default('') is match('^sha256:[0-9a-f]{64}$')
+    fail_msg: Fournir kube_discovery_ca_hash vérifié depuis le control plane avant le join.
+
+- name: Vérifier le fichier du jeton sans le lire
+  ansible.builtin.stat:
+    path: "{{ kube_bootstrap_token_file }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: kube_token_file
+
+- name: Exiger un jeton temporaire standard réservé à root
+  ansible.builtin.assert:
+    that:
+      - kube_token_file.stat.exists
+      - kube_token_file.stat.isreg
+      - kube_token_file.stat.uid == 0
+      - kube_token_file.stat.gid == 0
+      - kube_token_file.stat.mode == '0600'
+      - kube_token_file.stat.size in [23, 24]
+    fail_msg: Attendu un fichier de jeton root:root 0600 dans /run, transmis par un canal confidentiel approuvé.
+
+- name: Vérifier l'accès TCP à l'API privée avant de consommer le jeton
+  ansible.builtin.wait_for:
+    host: "{{ kube_api_private_ip }}"
+    port: 6443
+    timeout: 15
+
+- name: Joindre le worker sans mettre le jeton dans un argument, un cache ou une sortie
+  block:
+    - name: Lire le jeton
+      ansible.builtin.slurp:
+        src: "{{ kube_bootstrap_token_file }}"
+      register: kube_join_token_input
+      no_log: true
+
+    - name: Valider le format du jeton sans l'afficher
+      ansible.builtin.assert:
+        that: kube_join_token_input.content | b64decode | trim is match('^[a-z0-9]{6}\.[a-z0-9]{16}$')
+      no_log: true
+
+    - name: Réserver un fichier privé sur le tmpfs
+      ansible.builtin.tempfile:
+        state: file
+        path: /run
+        prefix: kube-sec65-join-
+      register: kube_join_config_file
+
+    - name: Écrire la configuration sensible et la valider
+      ansible.builtin.template:
+        src: kubeadm-join.yml.j2
+        dest: "{{ kube_join_config_file.path }}"
+        owner: root
+        group: root
+        mode: "0600"
+        validate: kubeadm config validate --config %s
+      no_log: true
+      diff: false
+
+    - name: Joindre avec validation de la CA et arrêter en cas d'échec
+      ansible.builtin.command:
+        argv: [kubeadm, join, --config, "{{ kube_join_config_file.path }}"]
+      no_log: true
+
+  always:
+    - name: Effacer la configuration et le jeton temporaires même après échec
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: "{{ [kube_bootstrap_token_file] + ([kube_join_config_file.path] if kube_join_config_file.path is defined else []) }}"

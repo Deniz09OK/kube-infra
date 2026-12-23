@@ -1,0 +1,78 @@
+---
+- name: Tester les configurations sans services ni droits root
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../inventory/group_vars/k8s_cluster.yml
+  vars:
+    ansible_python_interpreter: "{{ ansible_playbook_python }}"
+    kube_node_private_ip: 10.77.0.10
+    kube_discovery_ca_hash: "sha256:{{ 'a' * 64 }}"
+    kube_join_token_input:
+      content: "{{ 'abcdef.0123456789abcdef' | b64encode }}"
+    fixtures:
+      - src: ../roles/containerd/templates/config.toml.j2
+        dest: containerd.toml
+      - src: ../roles/control_plane/templates/kubeadm-init.yml.j2
+        dest: init.yaml
+      - src: ../roles/workers/templates/kubeadm-join.yml.j2
+        dest: join.yaml
+  tasks:
+    - name: Utiliser des adresses réservées au test
+      ansible.builtin.set_fact:
+        kube_api_private_ip: 10.77.0.10
+        kube_api_public_san: 192.0.2.10
+
+    - name: Réserver un répertoire pour les artefacts synthétiques
+      ansible.builtin.tempfile:
+        state: directory
+      register: fixture_dir
+
+    - name: Exécuter les validateurs sur les rendus réels
+      block:
+        - name: Rendre les templates du playbook
+          ansible.builtin.template:
+            src: "{{ item.src }}"
+            dest: "{{ fixture_dir.path }}/{{ item.dest }}"
+            mode: '0600'
+          loop: "{{ fixtures }}"
+
+        - name: Valider les fichiers kubeadm v1beta4 avec le binaire voulu
+          ansible.builtin.command:
+            argv: [kubeadm, config, validate, --config, "{{ fixture_dir.path }}/{{ item }}"]
+          loop: [init.yaml, join.yaml]
+          changed_when: false
+
+        - name: Contrôler le contenu Kubernetes rendu
+          vars:
+            init_docs: "{{ lookup('file', fixture_dir.path ~ '/init.yaml') | from_yaml_all }}"
+            join_doc: "{{ lookup('file', fixture_dir.path ~ '/join.yaml') | from_yaml }}"
+          ansible.builtin.assert:
+            that:
+              - init_docs[0].localAPIEndpoint.advertiseAddress == kube_api_private_ip
+              - init_docs[0].bootstrapTokens[0].ttl == '10m'
+              - init_docs[1].controlPlaneEndpoint == '10.77.0.10:6443'
+              - init_docs[1].apiServer.certSANs == ['localhost', '10.77.0.10', '192.0.2.10']
+              - init_docs[2].cgroupDriver == 'systemd'
+              - join_doc.discovery.bootstrapToken.apiServerEndpoint == init_docs[1].controlPlaneEndpoint
+              - join_doc.discovery.bootstrapToken.caCertHashes == [kube_discovery_ca_hash]
+              - not join_doc.discovery.bootstrapToken.unsafeSkipCAVerification
+
+        - name: Faire analyser le TOML par containerd sans démarrer le service
+          ansible.builtin.command:
+            argv: [containerd, --config, "{{ fixture_dir.path }}/containerd.toml", config, dump]
+          register: runtime_dump
+          changed_when: false
+
+        - name: Vérifier les réglages effectifs du runtime
+          ansible.builtin.assert:
+            that:
+              - runtime_dump.stdout is match('^version = [34]\n')
+              - "\"SystemdCgroup = true\" in runtime_dump.stdout"
+              - "\"sandbox = '\" ~ containerd_pause_image ~ \"'\" in runtime_dump.stdout"
+      always:
+        - name: Retirer le répertoire de test isolé
+          ansible.builtin.file:
+            path: "{{ fixture_dir.path }}"
+            state: absent

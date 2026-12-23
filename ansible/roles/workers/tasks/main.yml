@@ -1,11 +1,33 @@
 ---
-- name: Vérifier si le nœud est déjà joint au cluster
-  ansible.builtin.stat:
-    path: /etc/kubernetes/kubelet.conf
-  register: workers_kubelet_conf
+- name: Refuser un état partiel ou des marqueurs de control plane sur un worker
+  ansible.builtin.assert:
+    that: >-
+      kube_existing_paths | length == 0 or
+      (kube_required_worker_paths | difference(kube_existing_paths) | length == 0 and
+       kube_existing_paths | intersect(kube_forbidden_worker_paths) | length == 0)
+    fail_msg: "Worker partiel ou incohérent : {{ kube_existing_paths }}. Aucun reset automatique."
+  vars:
+    kube_required_worker_paths:
+      - /etc/kubernetes/kubelet.conf
+      - /etc/kubernetes/pki/ca.crt
+      - /var/lib/kubelet/config.yaml
+      - /var/lib/kubelet/kubeadm-flags.env
+    kube_forbidden_worker_paths:
+      - /etc/kubernetes/admin.conf
+      - /etc/kubernetes/super-admin.conf
+      - /etc/kubernetes/bootstrap-kubelet.conf
+      - /etc/kubernetes/manifests/kube-apiserver.yaml
+      - /etc/kubernetes/manifests/kube-controller-manager.yaml
+      - /etc/kubernetes/manifests/kube-scheduler.yaml
+      - /etc/kubernetes/manifests/etcd.yaml
+      - /etc/kubernetes/pki/ca.key
+      - /var/lib/etcd/member
 
-- name: Joindre le nœud au cluster Kubernetes
-  ansible.builtin.command:
-    cmd: "{{ hostvars[groups['control_plane'][0]]['control_plane_node_join_command'] }}"
-    creates: /etc/kubernetes/kubelet.conf
-  when: not workers_kubelet_conf.stat.exists
+- name: Joindre exclusivement un worker sans trace de cluster
+  ansible.builtin.import_tasks: join.yml
+  when: kube_existing_paths | length == 0
+
+- name: Vérifier le worker sans le réinitialiser s'il existe déjà
+  ansible.builtin.import_tasks: ../../common/tasks/node-health.yml
+  vars:
+    kube_health_kubeconfig: /etc/kubernetes/kubelet.conf

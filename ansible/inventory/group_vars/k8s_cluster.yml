@@ -1,11 +1,17 @@
 ---
-ansible_connection: ssh
-kube_version: "1.37"
-kube_os_arch: amd64
-kube_os_distro: ubuntu
-# IP privee VPC stable de kube-1 (facts), resolvable par tous les noeuds
-kube_control_plane_endpoint: "{{ hostvars[groups['control_plane'][0]].ansible_default_ipv4.address }}"
+ansible_connection: local
+ansible_user: ec2-user
+kube_version: "1.37.4"
+kube_rpm_release: "150500.1.1"
+# IP privée VPC explicite du control plane, à valider avant la reconstruction.
+kube_api_private_ip: "10.0.0.98"
+kube_control_plane_endpoint: "{{ kube_api_private_ip }}:6443"
+# Facultatif : IP publique stable déjà approuvée, SAN uniquement (pas d'écoute/SG).
+kube_api_public_san: ""
+kube_cri_socket: unix:///run/containerd/containerd.sock
+kube_bootstrap_token_file: /run/kube-sec65.token
 pod_network_cidr: 192.168.0.0/16
 calico_manifest_url: https://raw.githubusercontent.com/projectcalico/calico/v3.33.1/manifests/calico.yaml
+calico_manifest_checksum: sha256:3368e62807b949438842e31f46c9b6df741731b4c755d0a622dd062b2cb20495
 containerd_pause_image: registry.k8s.io/pause:3.10.1
 kube_control_plane_allow_workloads: true
