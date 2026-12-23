@@ -1,0 +1,23 @@
+---
+# Non amorcée par SEC-65 : vérifier que le chemin helm existe côté application avant toute création.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: kube-app
+  namespace: argocd
+  labels:
+    app.kubernetes.io/name: kube-app
+    app.kubernetes.io/part-of: argocd
+spec:
+  project: kube-app
+  source:
+    repoURL: "https://github.com/Deniz09OK/kube-app.git"
+    targetRevision: HEAD
+    path: helm
+  destination:
+    server: "https://kubernetes.default.svc"
+    namespace: kube-app
+  syncPolicy:
+    syncOptions:
+      - CreateNamespace=true
+      - ServerSideApply=true
