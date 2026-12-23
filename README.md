@@ -18,4 +18,6 @@ Repo GitOps **infra** du projet Epitech "KUBE — Sailing through the Clouds" (e
 
 ## Documentation
 
+Voir le [runbook de reconstruction SEC-65](./docs/SEC-65-findings.md) pour le provisionnement SSM local, le bootstrap GitOps sans prune et les garde-fous de restauration.
+
 Voir [AGENT.md](./AGENT.md) pour le detail complet et [CONTRIBUTING.md](./CONTRIBUTING.md) pour la convention de commits.
