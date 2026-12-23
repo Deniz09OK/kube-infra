@@ -32,6 +32,21 @@ def kubectl():
         argv = argv[1:]
     kube_system = ['-n', 'kube-system']
     ds = 'daemonset/calico-node'
+    cp_taint = 'node-role.kubernetes.io/control-plane'
+    source = root / 'calico-fixture'
+    taint_state = root / 'taints.json'
+    restricted_effects = {'taint-absent': [], 'taint-noexecute': ['NoExecute'],
+                          'taint-mixed': ['NoSchedule', 'NoExecute', 'PreferNoSchedule']}
+
+    def taint(key, effect):
+        return {'key': key, 'effect': effect}
+
+    def restricted_taints():
+        if taint_state.exists():
+            return json.loads(taint_state.read_text())
+        return [dict(taint('example.org/dedicated', 'NoExecute'), value='system'),
+                *(taint(cp_taint, effect) for effect in restricted_effects[fault])]
+
     if argv == ['get', '--raw=/readyz']:
         print('ok')
     elif argv in (['-n', 'kube-public', 'get', 'configmap/cluster-info'],
@@ -40,29 +55,33 @@ def kubectl():
         require(fault != 'init-interrupted')
     elif argv[:3] == ['apply', '--server-side', '-f']:
         manifest = Path(argv[3])
-        require(manifest.parent == root and manifest.read_text() == 'fixture Calico\n')
+        require(manifest.parent == root and manifest.read_bytes() == source.read_bytes())
         (root / 'calico-applied').touch()
         print('serverside-applied')
     elif argv == kube_system + ['get', ds, '-o', 'json']:
         require(fault != 'calico-missing' or (root / 'calico-applied').exists())
-        image = 'quay.io/calico/node:v3.33.1'
+        spec = json.loads(source.read_text())['spec']
+        template = spec['template']['spec']
         if fault == 'calico-drift':
-            image = image.replace('3.33.1', '3.31.0')
+            template['containers'][0]['image'] = 'quay.io/calico/node:v3.31.0'
+        if fault == 'calico-template-init-drift':
+            template['initContainers'][0]['image'] = 'quay.io/calico/calico:v3.31.0'
         status = {'observedGeneration': 1 if fault == 'calico-unobserved' else 2}
         print(json.dumps({
             'metadata': {'generation': 2, 'uid': 'fixture-calico'}, 'status': status,
-            'spec': {'replicas': 1, 'template': {'spec': {'containers': [
-                {'name': 'calico-node', 'image': image},
-            ]}}},
+            'spec': spec,
         }))
     elif argv == kube_system + ['get', 'pods', '-l', 'k8s-app=calico-node', '--field-selector', 'spec.nodeName=fixture-cp', '-o', 'json']:
-        image = 'quay.io/calico/node:' + ('v3.31.0' if fault == 'calico-wrong-local-image' else 'v3.33.1')
+        spec = json.loads(source.read_text())['spec']['template']['spec']
+        spec['nodeName'] = 'fixture-cp'
+        if fault == 'calico-wrong-local-image':
+            spec['containers'][0]['image'] = 'quay.io/calico/node:v3.31.0'
+        if fault == 'calico-wrong-local-init':
+            spec['initContainers'][0]['name'] = 'unexpected-init-name'
+        owner = 'different-daemonset' if fault == 'calico-wrong-owner' else 'fixture-calico'
         pod = {
-            'metadata': {'ownerReferences': [{'kind': 'DaemonSet', 'uid': 'fixture-calico', 'controller': True}]},
-            'spec': {'nodeName': 'fixture-cp', 'containers': [{'name': 'calico-node', 'image': image}],
-                     'initContainers': [{'image': f'quay.io/calico/{image}:v3.33.1'} for image in (
-                         'calico', 'third-party-cni-plugins', 'calico', 'node',
-                     )]},
+            'metadata': {'ownerReferences': [{'kind': 'DaemonSet', 'uid': owner, 'controller': True}]},
+            'spec': spec,
             'status': {'conditions': [{'type': 'Ready', 'status': 'False' if fault == 'calico-unready' else 'True'}]},
         }
         print(json.dumps({'items': [] if fault == 'calico-empty' else [pod]}))
@@ -72,14 +91,26 @@ def kubectl():
     elif argv[:3] == ['get', 'node', 'fixture-cp']:
         if argv[3:] == ['-o', 'json']:
             has_taint = fault in ('taint', 'calico-missing', 'taint-write-ignored') and not (root / 'taint-removed').exists()
-            taints = [{'key': 'node-role.kubernetes.io/control-plane', 'effect': 'NoSchedule'}] if has_taint else []
+            taints = restricted_taints() if fault in restricted_effects else ([taint(cp_taint, 'NoSchedule')] if has_taint else [])
             print(json.dumps({'spec': {'taints': taints}}))
         else:
             require(len(argv) == 4 and argv[3].startswith('-o=jsonpath='))
             print('v1.37.4 10.77.0.10 True')
-    elif argv == ['taint', 'node', 'fixture-cp', 'node-role.kubernetes.io/control-plane-']:
+    elif argv == ['taint', 'node', 'fixture-cp', f'{cp_taint}-'] and fault not in restricted_effects:
         if fault != 'taint-write-ignored':
             (root / 'taint-removed').touch()
+    elif argv[:3] == ['taint', 'node', 'fixture-cp'] and fault in restricted_effects:
+        require(not taint_state.exists())
+        require(argv[3:] == {
+            'taint-absent': [f'{cp_taint}:NoSchedule'],
+            'taint-noexecute': [f'{cp_taint}:NoSchedule', f'{cp_taint}:NoExecute-'],
+            'taint-mixed': [f'{cp_taint}:NoExecute-', f'{cp_taint}:PreferNoSchedule-'],
+        }[fault])
+        remaining = [entry for entry in restricted_taints()
+                     if f"{entry['key']}:{entry['effect']}-" not in argv[3:]]
+        if f'{cp_taint}:NoSchedule' in argv[3:]:
+            remaining.append(taint(cp_taint, 'NoSchedule'))
+        taint_state.write_text(json.dumps(remaining))
     else:
         require(False)
 

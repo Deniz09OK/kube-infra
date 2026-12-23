@@ -40,11 +40,19 @@ CASES = [
     ('issue-with-empty-calico', 'join-token', 'calico-empty', 'Attendre exclusivement le pod CNI Ready'),
     ('issue-with-unready-calico', 'join-token', 'calico-unready', 'Attendre exclusivement le pod CNI Ready'),
     ('issue-with-wrong-local-cni', 'join-token', 'calico-wrong-local-image', 'Attendre exclusivement le pod CNI Ready'),
+    ('issue-with-wrong-local-init', 'join-token', 'calico-wrong-local-init', 'Attendre exclusivement le pod CNI Ready'),
+    ('issue-with-wrong-calico-owner', 'join-token', 'calico-wrong-owner', 'Attendre exclusivement le pod CNI Ready'),
     ('issue-with-old-calico', 'join-token', 'calico-drift', 'Version déclarée de Calico divergente'),
+    ('issue-with-drifted-calico-template', 'join-token', 'calico-template-init-drift', 'Version déclarée de Calico divergente'),
     ('issue-with-stale-calico', 'join-token', 'calico-unobserved', 'Exiger le DaemonSet Calico'),
+    ('issue-with-unverified-calico-source', 'join-token', 'calico-bad-checksum', 'Télécharger le manifeste Calico épinglé'),
     ('issue-before-taint-policy', 'join-token', 'taint', 'Le taint du control plane diverge'),
+    ('issue-with-noexecute', 'join-token', 'taint-noexecute', 'Le taint du control plane diverge'),
     ('resume-calico-and-taint', 'control-plane', 'calico-missing', None),
     ('resume-already-converged', 'control-plane', '', None),
+    ('resume-restricted-add', 'control-plane', 'taint-absent', None),
+    ('resume-restricted-replace', 'control-plane', 'taint-noexecute', None),
+    ('resume-restricted-cleanup', 'control-plane', 'taint-mixed', None),
     ('verify-taint-after-write', 'control-plane', 'taint-write-ignored', 'Le taint du control plane diverge'),
     ('issue-gated', 'join-token', '', 'Générer un jeton à durée de vie'),
     ('worker-invalid-ca', 'worker', 'bad-ca', 'Fournir kube_discovery_ca_hash'),
@@ -69,7 +77,16 @@ def run(case, root, bin_dir, ansible, port):
     tmp = root / label
     tmp.mkdir()
     manifest = tmp / 'calico-fixture'
-    manifest.write_text('fixture Calico\n')
+    manifest.write_text(json.dumps({
+        'apiVersion': 'apps/v1', 'kind': 'DaemonSet', 'metadata': {'namespace': 'kube-system', 'name': 'calico-node'},
+        'spec': {'template': {'spec': {
+            'containers': [{'name': 'calico-node', 'image': 'quay.io/calico/node:v3.33.1'}],
+            'initContainers': [{'name': name, 'image': f'quay.io/calico/{image}:v3.33.1'} for name, image in (
+                ('upgrade-ipam', 'calico'), ('cni-plugins', 'third-party-cni-plugins'),
+                ('install-cni', 'calico'), ('ebpf-bootstrap', 'node'),
+            )],
+        }}},
+    }))
     token = tmp / 'worker-token'
     target = tmp / 'do-not-delete'
     target.write_text('protected fixture\n')
@@ -112,7 +129,8 @@ def run(case, root, bin_dir, ansible, port):
         'kube_cri_socket': 'unix:///run/wrong.sock' if fault == 'wrong-socket' else 'unix:///run/containerd/containerd.sock',
         'kube_discovery_ca_hash': 'invalid' if fault == 'bad-ca' else 'sha256:' + 'a' * 64,
         'calico_manifest_url': manifest.as_uri(),
-        'calico_manifest_checksum': 'sha256:' + sha256(manifest.read_bytes()).hexdigest(),
+        'calico_manifest_checksum': 'sha256:' + ('0' * 64 if fault == 'calico-bad-checksum' else sha256(manifest.read_bytes()).hexdigest()),
+        'kube_control_plane_allow_workloads': fault not in ('taint-absent', 'taint-noexecute', 'taint-mixed'),
         'fixture_token': str(token), 'fixture_tmpdir': str(tmp), 'fixture_port': port,
     }))
     env = dict(os.environ, ANSIBLE_CONFIG=str(HERE.parent / 'ansible.cfg'), ANSIBLE_NOCOLOR='1',
@@ -141,14 +159,35 @@ def run(case, root, bin_dir, ansible, port):
 
     expected_rc = 2 if error else 0
     prove(result.returncode == expected_rc and (not error or error in result.stdout), f'attendu rc={expected_rc}: {error}')
+    prove(not list(tmp.glob('kube-sec65-calico-*')), 'manifeste temporaire nettoyé même en échec')
+    if fault == 'calico-template-init-drift':
+        prove(any('daemonset/calico-node' in c for c in calls) and not any('pods' in c for c in calls),
+              'template refusé avant toute attente de pod, même si le pod local est sain')
     if label == 'issue-gated':
         prove((tmp / 'issue-gate-reached').is_file() and len(mutations) == 1 and mutations[-1][0] == 'kubeadm', 'frontière du jeton')
     elif label.startswith('resume-') or label == 'verify-taint-after-write':
-        prove((tmp / 'calico-applied').is_file() and not list(tmp.glob('kube-sec65-calico-*')), 'reprise Calico et nettoyage')
+        prove((tmp / 'calico-applied').is_file(), 'reprise Calico')
         expect_taint = label != 'resume-already-converged'
         prove(len(mutations) == (2 if expect_taint else 1) and sum('taint' in call for call in mutations) == expect_taint,
               'reprise du taint sans nouveau init ni jeton')
         prove((tmp / 'taint-removed').exists() == (label == 'resume-calico-and-taint'), 'preuve du taint')
+        if label.startswith('resume-restricted-'):
+            write = mutations[1]
+            prove(calls.index(write) > next(i for i, c in enumerate(calls) if 'pods' in c)
+                  and calls.index(write) > next(i for i, c in enumerate(calls) if any(s.startswith('-o=jsonpath=') for s in c))
+                  and 'node' in calls[calls.index(write) + 1], 'CNI et nœud vérifiés avant écriture, puis relecture')
+            state = (tmp / 'taints.json').read_text()
+            prove(json.loads(state) == [
+                {'key': 'example.org/dedicated', 'value': 'system', 'effect': 'NoExecute'},
+                {'key': 'node-role.kubernetes.io/control-plane', 'effect': 'NoSchedule'},
+            ], 'NoSchedule seul pour la clé control plane, autre taint inchangé')
+            call_log.unlink()
+            replay = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100, check=False)
+            replay_calls = [json.loads(line) for line in call_log.read_text().splitlines()]
+            prove(replay.returncode == 0 and not any(set(c) & {'taint', 'init', 'create'} for c in replay_calls)
+                  and (tmp / 'taints.json').read_text() == state,
+                  f'replay sans écriture de taint, init ni jeton\n{replay.stdout}')
+            print(f'{label} (replay): rc={replay.returncode}, aucune écriture de taint', flush=True)
     else:
         prove(not mutations, f'phase bloquée ou lecture seule, appels mutateurs inattendus : {mutations}')
     if phase == 'worker':

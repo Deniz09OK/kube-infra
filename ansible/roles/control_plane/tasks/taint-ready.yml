@@ -21,15 +21,22 @@
         - "'control-plane' in ansible_run_tags and kube_control_plane_allow_workloads | bool"
         - node_taints | selectattr('key', 'equalto', cp_taint) | length > 0
 
-    - name: Rétablir NoSchedule s'il manque quand le plan interdit les workloads
+    - name: Normaliser le seul taint control plane en une mise à jour sans fenêtre sans taint
       vars:
         node_taints: "{{ (kube_cp_before_taint.stdout | from_json).spec.taints | default([]) }}"
+        cp_effects: "{{ node_taints | selectattr('key', 'equalto', cp_taint) | map(attribute='effect') | list }}"
+        cp_add: "{{ [cp_taint ~ ':NoSchedule'] if 'NoSchedule' not in cp_effects else [] }}"
+        cp_remove: >-
+          {{ [cp_taint] | product(cp_effects | reject('equalto', 'NoSchedule')) |
+             map('join', ':') | map('regex_replace', '$', '-') | list }}
       ansible.builtin.command:
-        argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, taint, node, "{{ inventory_hostname }}", "{{ cp_taint }}:NoSchedule"]
+        argv: >-
+          {{ ['kubectl', '--kubeconfig=/etc/kubernetes/admin.conf', '--request-timeout=8s',
+              'taint', 'node', inventory_hostname] + cp_add + cp_remove }}
       changed_when: true
       when:
         - "'control-plane' in ansible_run_tags and not kube_control_plane_allow_workloads | bool"
-        - node_taints | selectattr('key', 'equalto', cp_taint) | length == 0
+        - cp_effects != ['NoSchedule']
 
     - name: Relire le nœud après convergence ou en vérification seule
       ansible.builtin.command:

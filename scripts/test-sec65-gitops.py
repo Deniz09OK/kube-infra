@@ -13,7 +13,7 @@ import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
-KUBECTL = '''import json, os, sys
+KUBECTL = '''import json, os, sys, time
 from pathlib import Path
 root = Path(os.environ['FIXTURE'])
 assert sys.argv[1:] == ['--kubeconfig', str(root / 'empty'), '--context', 'fixture', 'apply',
@@ -22,7 +22,11 @@ assert sys.argv[1:] == ['--kubeconfig', str(root / 'empty'), '--context', 'fixtu
 data = sys.stdin.buffer.read()
 with (root / 'calls').open('ab') as log:
     log.write(data + b'\\n')
-sys.exit(1 if json.loads(data)['metadata']['name'] == 'conflict' else 0)
+name = json.loads(data)['metadata']['name']
+if name == 'hang':
+    (root / 'hung-pid').write_text(str(os.getpid()))
+    time.sleep(60)
+sys.exit(1 if name == 'conflict' else 0)
 '''
 
 
@@ -42,7 +46,7 @@ def guardrails():
         second = resource('Service', 'second', namespace='test')
         conflict = resource('Deployment', 'conflict', namespace='test')
 
-        def verify(label, payload, expected_calls, expected_rc, option=None, checksum=None):
+        def verify(label, payload, expected_calls, expected_rc, option=None, checksum=None, timeout=10):
             artifact = tmp / 'candidate.jsonl'
             lines = payload if isinstance(payload, list) else None
             data = b''.join(json.dumps(obj).encode() + b'\n' for obj in lines) if lines is not None else payload
@@ -52,10 +56,11 @@ def guardrails():
                    '--context', 'fixture', '--sha256', checksum or hashlib.sha256(data).hexdigest(), str(artifact)]
             if option:
                 cmd.append(option)
-            result = subprocess.run(cmd, env=env, capture_output=True, timeout=10, check=False)
+            result = subprocess.run(cmd, env=env, capture_output=True, timeout=timeout, check=False)
             calls = (tmp / 'calls').read_bytes().splitlines()
             assert result.returncode == expected_rc and calls == data.splitlines()[:expected_calls], (label, result)
             print(f'{label}: rc={result.returncode}, appels={len(calls)}')
+            return result
 
         verify('exact-objects', [first, second], 2, 0)
         verify('first-conflict-stops', [first, conflict, second], 2, 1)
@@ -69,6 +74,14 @@ def guardrails():
                            ('argocd.argoproj.io/sync-options', 'Replace=true')):
             verify(f'reject-{value}', [first, resource('Deployment', 'excluded', annotations={key: value})], 0, 1)
         verify('rollback-no-controllers', [first, resource('Deployment', 'excluded', namespace='argocd')], 0, 1, '--rollback')
+        hung = verify('kubectl-timeout-stops', [first, resource('Service', 'hang', namespace='test'), second], 2, 1, timeout=50)
+        assert not hung.stdout and hung.stderr.decode().strip() == 'NO-GO : délai total kubectl dépassé sur Service/test/hang (40 s)', hung
+        try:
+            os.kill(int((tmp / 'hung-pid').read_text()), 0)
+        except ProcessLookupError:
+            pass
+        else:
+            raise AssertionError('kubectl bloqué encore vivant')
 
 
 def rendered(paths):

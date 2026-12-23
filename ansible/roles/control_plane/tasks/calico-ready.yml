@@ -1,4 +1,16 @@
 ---
+- name: Extraire les noms et images init du DaemonSet Calico épinglé
+  vars:
+    calico_source_ds: >-
+      {{ kube_calico_source.content | b64decode | from_yaml_all |
+         selectattr('kind', 'defined') | selectattr('kind', 'equalto', 'DaemonSet') |
+         selectattr('metadata.name', 'equalto', 'calico-node') |
+         selectattr('metadata.namespace', 'equalto', 'kube-system') | list }}
+    calico_source_init: "{{ calico_source_ds[0].spec.template.spec.initContainers }}"
+  ansible.builtin.set_fact:
+    calico_init_names: "{{ calico_source_init | map(attribute='name') | list }}"
+    calico_init_images: "{{ calico_source_init | map(attribute='image') | list }}"
+
 - name: Exiger le DaemonSet Calico et sa génération observée
   ansible.builtin.command:
     argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, --request-timeout=8s, -n, kube-system, get, daemonset/calico-node, -o, json]
@@ -12,11 +24,16 @@
   delay: "{{ kube_gate_retry_delay | default(5) }}"
 
 - name: Contrôler la version du CNI déclaré avant d'attendre son pod local
+  vars:
+    calico_template: "{{ (kube_calico_ds.stdout | from_json).spec.template.spec }}"
+    calico_template_init: "{{ calico_template.initContainers | default([]) }}"
   ansible.builtin.assert:
-    that: >-
-      (kube_calico_ds.stdout | from_json).spec.template.spec.containers |
-      selectattr('name', 'equalto', 'calico-node') | map(attribute='image') | list ==
-      ['quay.io/calico/node:' ~ calico_version]
+    that:
+      - >-
+        calico_template.containers | selectattr('name', 'equalto', 'calico-node') |
+        map(attribute='image') | list == ['quay.io/calico/node:' ~ calico_version]
+      - calico_template_init | map(attribute='name') | list == calico_init_names
+      - calico_template_init | map(attribute='image') | list == calico_init_images
     fail_msg: Version déclarée de Calico divergente ; pas de jeton.
 
 - name: Attendre exclusivement le pod CNI Ready sur le control plane
@@ -41,6 +58,7 @@
     calico_ds: "{{ kube_calico_ds.stdout | from_json }}"
     calico_pods: "{{ (kube_calico_local.stdout | from_json)['items'] | rejectattr('metadata.deletionTimestamp', 'defined') | list }}"
     calico_pod: "{{ calico_pods[0] }}"
+    calico_pod_init: "{{ calico_pod.spec.initContainers | default([]) }}"
   until: >-
     kube_calico_local.rc == 0 and calico_pods | length == 1 and
     calico_pod.spec.nodeName == inventory_hostname and
@@ -50,8 +68,7 @@
       selectattr('status', 'equalto', 'True') | list | length == 1 and
     calico_pod.spec.containers | selectattr('name', 'equalto', 'calico-node') | map(attribute='image') | list ==
       ['quay.io/calico/node:' ~ calico_version] and
-    calico_pod.spec.initContainers | map(attribute='image') | list ==
-      ['quay.io/calico/calico:' ~ calico_version, 'quay.io/calico/third-party-cni-plugins:' ~ calico_version,
-       'quay.io/calico/calico:' ~ calico_version, 'quay.io/calico/node:' ~ calico_version]
+    calico_pod_init | map(attribute='name') | list == calico_init_names and
+    calico_pod_init | map(attribute='image') | list == calico_init_images
   retries: 30
   delay: "{{ kube_gate_retry_delay | default(5) }}"

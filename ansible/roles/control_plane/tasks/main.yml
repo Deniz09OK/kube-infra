@@ -76,8 +76,7 @@
     - {namespace: kube-system, resource: daemonset/kube-proxy}
   changed_when: false
 
-- name: Converger Calico aussi après interruption, sans réexécuter kubeadm init
-  when: "'control-plane' in ansible_run_tags"
+- name: Vérifier Calico depuis le manifeste épinglé, et le converger uniquement en phase control-plane
   block:
     - name: Réserver un fichier local pour le manifeste Calico
       ansible.builtin.tempfile:
@@ -90,22 +89,28 @@
         url: "{{ calico_manifest_url }}"
         checksum: "{{ calico_manifest_checksum }}"
         dest: "{{ kube_calico_manifest.path }}"
-        mode: "0644"
+        mode: "0600"
+
+    - name: Lire la source vérifiée pour les contrôles Calico
+      ansible.builtin.slurp:
+        src: "{{ kube_calico_manifest.path }}"
+      register: kube_calico_source
 
     - name: Appliquer Calico sans forcer les conflits
       ansible.builtin.command:
         argv: [kubectl, --kubeconfig=/etc/kubernetes/admin.conf, apply, --server-side, -f, "{{ kube_calico_manifest.path }}"]
       register: control_plane_calico_deploy
       changed_when: "'serverside-applied' in control_plane_calico_deploy.stdout"
+      when: "'control-plane' in ansible_run_tags"
+
+    - name: Prouver la convergence de Calico à partir des objets actifs
+      ansible.builtin.import_tasks: calico-ready.yml
   always:
     - name: Supprimer le manifeste temporaire Calico
       ansible.builtin.file:
         path: "{{ kube_calico_manifest.path }}"
         state: absent
       when: kube_calico_manifest.path is defined
-
-- name: Prouver la convergence de Calico à partir des objets actifs
-  ansible.builtin.import_tasks: calico-ready.yml
 
 - name: Vérifier le control plane, y compris son état Ready
   ansible.builtin.import_tasks: ../../common/tasks/node-health.yml

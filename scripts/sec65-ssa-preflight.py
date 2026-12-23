@@ -9,6 +9,9 @@ import subprocess
 import sys
 
 
+KUBECTL_TIMEOUT = 40  # Borne du processus entier, en plus du délai par requête.
+
+
 def unique_mapping(pairs):
     result = {}
     for key, value in pairs:
@@ -68,11 +71,14 @@ def main():
             raise ValueError('empreinte SHA-256 divergente')
         checked = list(objects(payload, args.rollback))  # Inspecter tout avant le premier appel.
         for identity, line in checked:
-            result = subprocess.run([
-                'kubectl', '--kubeconfig', str(args.kubeconfig), '--context', args.context, 'apply',
-                '--server-side', '--dry-run=server', '--field-manager=argocd-controller',
-                '--force-conflicts=false', '--validate=strict', '--request-timeout=30s', '-f', '-',
-            ], input=line, stdout=subprocess.DEVNULL, check=False)
+            try:
+                result = subprocess.run([
+                    'kubectl', '--kubeconfig', str(args.kubeconfig), '--context', args.context, 'apply',
+                    '--server-side', '--dry-run=server', '--field-manager=argocd-controller',
+                    '--force-conflicts=false', '--validate=strict', '--request-timeout=30s', '-f', '-',
+                ], input=line, stdout=subprocess.DEVNULL, check=False, timeout=KUBECTL_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                sys.exit(f'NO-GO : délai total kubectl dépassé sur {identity} ({KUBECTL_TIMEOUT} s)')
             if result.returncode:
                 sys.exit(f'NO-GO : premier refus SSA sur {identity} (kubectl rc={result.returncode})')
         print(f'PASS : {len(checked)} objets exacts, dry-run SSA serveur sans force.')
