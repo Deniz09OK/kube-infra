@@ -39,7 +39,7 @@ def verify(expected):
         [], [b'--config', config_arg], [b'-c', config_arg], [b'--config=' + config_arg],
     ):
         raise ValueError('commande containerd inattendue ; configuration chargée non prouvée')
-    if not re.search(r'\bv2\.', subprocess.check_output([proc / 'exe', '--version'], text=True, timeout=8)):
+    if not re.search(r'\sv?2\.\d', subprocess.check_output([proc / 'exe', '--version'], text=True, timeout=8)):
         raise ValueError('la version du processus containerd actif doit être 2.x')
     # containerd 2.x does not expose pinned_images through CRI Status; require the exact
     # import-free template to have been loaded at startup, not just parsed on disk.

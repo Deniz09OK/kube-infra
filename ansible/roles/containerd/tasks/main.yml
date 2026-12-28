@@ -8,11 +8,12 @@
   when: not sec65_transaction.stat.exists
   notify: Redémarrer containerd
 
+# Amont : « containerd <module> v2.x.y <commit> » ; paquet AL2023 : « containerd <module>/v2 2.x.y+unknown ».
 - name: Contrôler que le binaire installé utilise le schéma containerd 2.x
   ansible.builtin.command: containerd --version
   register: containerd_version
   changed_when: false
-  failed_when: containerd_version.rc != 0 or containerd_version.stdout is not search(' v2\.')
+  failed_when: containerd_version.rc != 0 or containerd_version.stdout is not search('\sv?2\.\d')
 
 - name: Créer le dossier de configuration containerd
   ansible.builtin.file:

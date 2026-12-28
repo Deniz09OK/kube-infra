@@ -37,15 +37,20 @@ def main():
 
         with patch.dict(verify.__globals__, {'PROC': root, 'CONFIG': config}), \
              patch('subprocess.run') as systemctl, patch('os.fstat', side_effect=root_owned), \
-             patch('subprocess.check_output', return_value='containerd v2.4.2') as version:
+             patch('subprocess.check_output') as version:
+            al2023 = 'containerd github.com/containerd/containerd/v2 2.2.7+unknown \n'
             for case, argv, timestamp, data, pids, error in (
                 ('chargé', b'/usr/bin/containerd\0', started, expected, [42, 42], None),
+                ('chargé AL2023', b'/usr/bin/containerd\0', started, expected, [42, 42], None),
+                ('version 1.x', b'/usr/bin/containerd\0', started, expected, [42], 'doit être 2.x'),
                 ('configuration ignorée', b'/usr/bin/containerd\0--config\0/elsewhere\0', started, expected, [42], 'commande'),
                 ('modifié après démarrage', b'/usr/bin/containerd\0', started - 2_000_000, expected, [42], 'configuration'),
                 ('pause divergente', b'/usr/bin/containerd\0', started, b'autre conf', [42], 'configuration'),
                 ('service remplacé', b'/usr/bin/containerd\0', started, expected, [42, 43], 'socket'),
             ):
                 (proc / 'cmdline').write_bytes(argv)
+                version.return_value = {'version 1.x': 'containerd github.com/containerd/containerd v1.7.27 abc\n',
+                                        'chargé': 'containerd v2.4.2'}.get(case, al2023)
                 with patch.dict(verify.__globals__, {'unit_property': lambda key: pids.pop(0) if key == 'MainPID' else timestamp}):
                     try:
                         verify(data)
