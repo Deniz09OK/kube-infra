@@ -83,13 +83,15 @@ Dépend d'une **publication distincte et approuvée**, non effectuée dans SEC-6
 
 Le patch Kustomize retire uniquement `update */finalizers` du `ClusterRole argocd-server`. [L'ajout amont #26009](https://github.com/argoproj/argo-cd/pull/26009) couvre `blockOwnerDeletion` lors de la création d'un Job depuis un CronJob, via [`OwnerReferencesPermissionEnforcement`](https://kubernetes.io/docs/reference/access-authn-authz/admission-controllers/#ownerreferencespermissionenforcement). Ni le bootstrap ni `base` ne rendent de CronJob/Workflow ni d'action serveur exigeant ce droit : aucun endpoint `/finalizers` n'est ajouté. Le fait que l'AppProject autorise le type `CronJob` ne déploie pas de CronJob. Les contrôleurs et leurs rôles distincts ne sont pas modifiés. Toute extension de ce flux exige une revue et un droit borné au propriétaire requis.
 
+Le bootstrap utilise dès le départ le field manager d'Argo CD (`argocd-controller`). Avec celui de `kubectl`, le préflight refuse les Deployments : `env[].valueFrom.fieldRef` est atomique et complété par `apiVersion: v1` côté serveur, d'où un conflit SSA entre deux gestionnaires sur une configuration pourtant identique. Ne pas résoudre ce conflit par la force.
+
 ```bash
-kubectl apply --server-side -k base/argocd &&
+kubectl apply --server-side --field-manager=argocd-controller -k base/argocd &&
   kubectl wait --for=condition=Established --timeout=120s \
     crd/applications.argoproj.io crd/applicationsets.argoproj.io crd/appprojects.argoproj.io &&
   kubectl -n argocd rollout status deployment/argocd-repo-server --timeout=180s &&
   kubectl -n argocd rollout status statefulset/argocd-application-controller --timeout=180s &&
-  kubectl apply --server-side -f base/argocd/appproject.yaml
+  kubectl apply --server-side --field-manager=argocd-controller -f base/argocd/appproject.yaml
 ```
 
 Puis instancier uniquement `kube-infra` après le contrôle Git (le SHA public est la seule substitution). L'Application est hors de `base` : une synchro ne pourra pas rétablir sa propre révision ou sa politique.
