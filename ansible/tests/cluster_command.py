@@ -17,14 +17,16 @@ ICI = Path(__file__).resolve().parent
 RACINE = ICI.parents[1]
 NOEUDS = ('kube-1', 'kube-2', 'kube-3')
 OUTILS = ('aws', 'session-manager-plugin', 'sudo', 'systemctl', 'crictl', 'kubectl', 'curl', 'bash', 'python3.13', 'ansible-playbook',
-          'hostname', 'ss', 'ctr', 'findmnt', 'pgrep', 'pip', 'kubeadm', 'sleep')
+          'hostname', 'ss', 'ctr', 'findmnt', 'pgrep', 'pip', 'kubeadm', 'sleep', 'date', 'rpm')
 JETON, SECRET, SESSION = 'abcdef.0123456789abcdef', 'motdepasse-tres-secret', 'session-argocd-secrete'
 OUI = ('--confirmer', 'kube-securepods')
+NOUVELLE = ('--confirmer', 'kube-securepods:nouvelle-fenetre')
 DEMONTAGE = ['verify-data-control-plane', 'preflight-teardown-control-plane', 'teardown-worker', 'verify-teardown-worker',
              'teardown-worker', 'verify-teardown-worker', 'teardown-control-plane', 'verify-teardown-control-plane']
 PREPARATION = ['enable-forwarding', 'prepare', 'prepare'] * 3
 CONSTRUCTION = ['control-plane', 'join-token', 'worker', 'join-token', 'worker']
 RECETTE = ['control-plane', 'worker', 'worker']
+PREUVES = ['verify-teardown-worker', 'verify-teardown-worker', 'verify-teardown-control-plane']
 
 
 def sh(*args, **options):
@@ -95,13 +97,30 @@ class Labo:
         canon = json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()
         (v / 'var/lib/kube-sec65').mkdir(mode=0o700)
         (v / 'var/lib/kube-sec65/attest.key').write_text('ancienne clé')
-        (v / 'var/lib/kube-sec65/teardown.log').write_text(f'BEGIN {self.vm.hashlib.sha256(canon).hexdigest()} {n}\nCOMPLETE\n')
+        for journal in ('teardown.log', 'wipe.log'):  # Elle avait aussi remis les nœuds à nu.
+            (v / 'var/lib/kube-sec65' / journal).write_text(f'BEGIN {self.vm.hashlib.sha256(canon).hexdigest()} {n}\nCOMPLETE\n')
 
     def restes(self, noeud):
         return [p for d in ('run', 'shm') for p in (self.d / noeud / d).iterdir() if p.name != 'mount']  # Créé par mount.
 
     def regler(self, **valeurs):
         self.vm.ecrire(self.vm.lire() | valeurs)
+
+    def noeud(self, nom, **valeurs):
+        etat = self.vm.lire()
+        etat['noeuds'][nom] |= valeurs
+        self.vm.ecrire(etat)
+
+    def redemarrer(self, nom, boot):
+        """Un kubelet activé par prepare mais sans configuration échoue et se relance en boucle."""
+        (self.d / nom / 'boot').write_text(f'c000000{boot}-0000-0000-0000-000000000000\n')
+        n = self.vm.lire()['noeuds'][nom]
+        if n['unite'] == 'loaded' and n['kubelet'] == 'inactive':
+            self.noeud(nom, kubelet='activating')
+
+    def traces(self):
+        """Journaux et clés de campagne des trois VM."""
+        return {f: f.read_bytes() for n in NOEUDS for f in (self.d / n / 'var/lib/kube-sec65').glob('*') if f.is_file()}
 
     def lancer(self, *args, rc=0, contient=(), entree=subprocess.DEVNULL):
         env = {'PATH': f'{self.d / "bin"}:{os.environ["PATH"]}', 'FIXTURE': str(self.d), 'HOME': str(self.d), 'USER': 'etudiant',
@@ -166,9 +185,9 @@ def succes(labo):
 
 
 def remise_a_nu(labo):
-    x = labo()
+    x = labo(campagne=True)
     x.lancer('reconstruire', '--remise-a-nu', *OUI, contient=['Remise à nu : kube-1, kube-2, kube-3', 'RECETTE RÉUSSIE'])
-    x.attendu(DEMONTAGE, ['wipe-node'] * 3, PREPARATION, CONSTRUCTION, RECETTE)
+    x.attendu(['archive-campaign'] * 3, DEMONTAGE, ['wipe-node'] * 3, PREPARATION, CONSTRUCTION, RECETTE)
 
 
 def vierge(labo):
@@ -197,6 +216,25 @@ def refus(labo):
         x.regler(**reglage)
         x.lancer('reconstruire', *OUI, rc=1, contient=[message])
         x.vm.ecrire(avant)
+    # Une panne n'est jamais lue comme un état vide.
+    x.regler(panne_api=True)
+    x.lancer('controle', rc=1, contient=['kube-1, sonde : rc='])
+    x.regler(panne_api=False)
+    x.noeud('kube-2', panne_cri=True)
+    x.lancer('controle', rc=1, contient=['kube-2, sonde : rc='])
+    x.noeud('kube-2', panne_cri=False, containerd='failed')
+    x.lancer('controle', rc=1, contient=['kube-2 : état partiel', 'conteneurs non lus'])
+    x.noeud('kube-2', containerd='active')
+    # Remise à nu impossible : dit par controle, avant tout démontage.
+    x.noeud('kube-1', dependant=True)
+    x.regler(local=True)
+    x.lancer('controle', contient=['--remise-a-nu serait refusée : kube-1', 'docker-25.0.8', 'demo/web-0 hostPath /srv/donnees',
+                                   'demo/web-0 emptyDir tmp'])
+    for commande in (('controle',), ('reconstruire', *OUI)):
+        x.lancer(*commande, '--remise-a-nu', rc=1, contient=['Remise à nu impossible : kube-1', 'docker-25.0.8'])
+    x.noeud('kube-1', dependant=False)
+    x.regler(local=False)
+    x.intact()
     x.regler(hote='ip-10-9-9-9')
     x.lancer('reconstruire', *OUI, rc=70, contient=['mauvais hôte', 'rien n\'a été exécuté'])
     x.regler(hote=None)
@@ -237,7 +275,14 @@ def coupure_demontage(labo):
     x.lancer('reconstruire', *OUI, rc=70, contient=['RÉSULTAT INCONNU', 'Ne pas relancer à l\'aveugle'])
     x.appels()
     for option in ((), ('--reprendre',)):
-        x.lancer('reconstruire', *option, *OUI, rc=1, contient=['kube-2 : démontage ou remise à nu interrompu', 'docs/SEC-65-cutover.md'])
+        x.lancer('reconstruire', *option, *OUI, rc=1, contient=['kube-2 : démontage interrompu', 'docs/SEC-65-cutover.md'])
+    x.regler(decalage=4000)  # Une nouvelle fenêtre n'ouvre pas ce cas.
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['kube-2 : démontage interrompu'])
+    x.intact()
+    # Cas B du runbook : rien n'était effacé, le responsable met le journal de côté et la campagne repart de zéro.
+    journal = x.d / 'kube-2/var/lib/kube-sec65/teardown.log'
+    journal.rename(journal.with_name('teardown.log.abandonne-20261228T200000Z'))
+    x.lancer('controle', contient=['démontera ce cluster'])
     x.intact()
 
 
@@ -254,19 +299,134 @@ def reprises_construction(labo):
     x.regler(faute=['kube-1', 'argocd_synchroniser', 'coupure'], bavard=True)  # join-token affiche le jeton : il doit être masqué.
     x.lancer('reconstruire', '--reprendre', *OUI, rc=70)
     x.attendu(PREPARATION[:6], CONSTRUCTION)  # kube-1 est déjà construit.
+    for reste in ('run/kube-sec65-gitops.a1B2c3', 'shm/kube-sec65-ansible.a1B2c3'):  # Laissés par un arrêt brutal.
+        (x.d / 'kube-1' / reste).mkdir(mode=0o700)
+        (x.d / 'kube-1' / reste / 'contenu').write_text(SESSION)
+    inconnu = x.d / 'kube-1/run/kube-sec65-autre'
+    inconnu.write_text('')
+    x.lancer('reconstruire', '--reprendre', *OUI, rc=1, contient=['À examiner à la main : /run/kube-sec65-autre'])
+    x.appels()
+    inconnu.unlink()
     x.lancer('reconstruire', '--reprendre', *OUI, contient=['À DÉMONTER, sans retour possible : rien', 'RECETTE RÉUSSIE'])
     x.attendu(['control-plane'], RECETTE)
 
 
 def fenetre(labo):
-    """VM redémarrée entre le démontage et la préparation."""
+    """Trois nœuds démontés, puis fenêtre passée et VM redémarrée : même campagne, nouvelle heure, confirmation propre."""
     x = labo()
     x.regler(faute=['kube-2', 'prepare', 'avant'])
     x.lancer('reconstruire', *OUI, rc=1)
     x.appels()
-    (x.d / 'kube-2/boot').write_text('c0000000-0000-0000-0000-000000000000\n')
-    x.lancer('reconstruire', '--reprendre', *OUI, rc=1, contient=['une VM a redémarré'])
+    traces = x.traces()
+    x.redemarrer('kube-2', 1)
+    x.regler(decalage=4000)
+    x.lancer('controle', '--reprendre', contient=['FENÊTRE PASSÉE OU VM REDÉMARRÉE', 'kube-securepods:nouvelle-fenetre'])
+    x.lancer('reconstruire', '--reprendre', *OUI, rc=1, contient=['Confirmation incorrecte, attendu : kube-securepods:nouvelle-fenetre'])
+    x.lancer('reconstruire', '--reprendre', rc=1, contient=['Confirmation absente'])
+    x.lancer('reconstruire', *NOUVELLE, rc=1, contient=['--reprendre'])
+
+    # L'état est constaté : trois journaux terminés ne suffisent pas.
+    marqueur = x.d / 'kube-3/etc/kubernetes/kubelet.conf'
+    marqueur.parent.mkdir(exist_ok=True)
+    marqueur.write_text('x')
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['kube-3 : état partiel', '/etc/kubernetes/kubelet.conf'])
+    marqueur.unlink()
+    x.noeud('kube-1', pods=1)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['kube-1 : état partiel', 'conteneurs présents'])
+    x.noeud('kube-1', pods=0, containerd='failed')
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['kube-1 : état partiel', 'conteneurs non lus'])
+    x.noeud('kube-1', containerd='inactive', shim=True)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['kube-1 : état partiel', 'conteneurs non lus'])
+    x.noeud('kube-1', containerd='active', shim=False)
+
+    # Un nœud d'une autre campagne, ou de la même campagne avec un autre plan.
+    journal = x.d / 'kube-3/var/lib/kube-sec65/teardown.log'
+    fichier, = (x.d / 'kube-3/home/ec2-user/sec65').glob('plan-*.json')
+    vrai = json.loads(fichier.read_text())['sec65_old_lab']
+    for autre, message in ((vrai | {'run_id': 'a0000000-0000-0000-0000-000000000000'}, 'campagnes différentes'),
+                           (vrai | {'ca_file_sha256': '0' * 64}, 'pas le même plan de campagne')):
+        canon = json.dumps(autre, sort_keys=True, separators=(',', ':')).encode()
+        fichier.write_text(json.dumps({'sec65_old_lab': autre}))
+        journal.write_text(f'BEGIN {x.vm.hashlib.sha256(canon).hexdigest()} kube-3\nCOMPLETE\n')
+        x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=[message])
+    fichier.write_text(json.dumps({'sec65_old_lab': vrai}))
+    journal.write_bytes(traces[journal])
     x.intact()
+
+    # Coupure pendant prepare : kubelet démasqué, préparation non finie. Deuxième redémarrage, deuxième fenêtre.
+    x.regler(faute=['kube-3', 'prepare', 'coupure'])
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=70, contient=['nouvelle fenêtre d\'une heure'])
+    x.attendu(PREUVES, PREPARATION[:4])
+    x.redemarrer('kube-2', 2)
+    x.redemarrer('kube-3', 3)
+    x.regler(decalage=8000)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, contient=['À DÉMONTER, sans retour possible : rien', 'RECETTE RÉUSSIE'])
+    x.attendu(PREUVES, PREPARATION, CONSTRUCTION, RECETTE)
+    x.exiger(x.traces() == traces, 'journal ou clé de campagne modifié')
+
+    # La campagne renouvelée s'archive comme une autre.
+    x.regler(faute=['kube-2', 'teardown-worker', 'avant'])
+    x.lancer('reconstruire', *OUI, rc=1, contient=['panne simulée'])
+    x.attendu(['archive-campaign'] * 3, DEMONTAGE[:2])
+
+
+def fenetre_joindre(labo):
+    """Fenêtre passée alors que kube-1 est reconstruit : les workers, déjà préparés, sont seulement joints."""
+    x = labo()
+    x.regler(faute=['kube-3', 'worker', 'avant'])
+    x.lancer('reconstruire', *OUI, rc=1)
+    x.appels()
+    x.redemarrer('kube-3', 1)
+    x.regler(decalage=4000)
+    x.lancer('reconstruire', '--reprendre', *OUI, contient=['À DÉMONTER, sans retour possible : rien', 'RECETTE RÉUSSIE'])
+    x.attendu(['control-plane', 'join-token', 'worker'], RECETTE)
+    # Cluster reconstruit dont kube-1 a disparu : les workers en service ne sont pas des nœuds démontés.
+    etat = x.vm.lire()
+    x.vm.vider('kube-1', etat)
+    x.vm.ecrire(etat)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['Nouvelle fenêtre impossible'])
+    x.intact()
+
+
+def fenetre_partielle(labo):
+    """kube-2 démonté, kube-3 et kube-1 en service, fenêtre passée et kube-1 redémarré."""
+    x = labo()
+    x.regler(faute=['kube-3', 'teardown-worker', 'avant'])
+    x.lancer('reconstruire', *OUI, rc=1)
+    x.appels()
+    x.redemarrer('kube-1', 1)
+    x.regler(decalage=4000, pv='pv-efs 8Gi RWX\n')
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['Données présentes : pv/pv-efs'])
+    x.regler(pv='')
+    x.lancer('reconstruire', '--reprendre', *OUI, rc=1, contient=['À DÉMONTER, sans retour possible : kube-1, kube-3', 'nouvelle-fenetre'])
+    x.intact()
+    x.regler(faute=['kube-1', 'teardown-control-plane', 'avant'])
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, rc=1, contient=['panne simulée'])
+    x.attendu(['verify-teardown-worker'], DEMONTAGE[:2], DEMONTAGE[4:6])
+    # kube-3 est fini sous le plan renouvelé, kube-2 sous le premier.
+    x.regler(decalage=8000)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, contient=['À DÉMONTER, sans retour possible : kube-1\n', 'RECETTE RÉUSSIE'])
+    x.attendu(PREUVES[:2], DEMONTAGE[:2], DEMONTAGE[6:], PREPARATION, CONSTRUCTION, RECETTE)
+
+
+def remise_a_nu_coupee(labo):
+    """Remise à nu coupée dans la fenêtre, puis après : terminée dans la même liste, jamais contournée."""
+    x = labo()
+    x.regler(faute=['kube-3', 'wipe-node', 'coupure'])
+    x.lancer('reconstruire', '--remise-a-nu', *OUI, rc=70)
+    x.attendu(DEMONTAGE, ['wipe-node'])
+    x.lancer('reconstruire', *OUI, rc=1, contient=['kube-3 : remise à nu interrompue', '--reprendre'])
+    x.noeud('kube-3', shim=True)
+    x.lancer('reconstruire', '--reprendre', *OUI, rc=1, contient=['kube-3 : état partiel'])
+    x.noeud('kube-3', shim=False)
+    x.intact()
+    x.regler(faute=['kube-1', 'wipe-node', 'coupure'])
+    x.lancer('reconstruire', '--reprendre', '--remise-a-nu', *OUI, rc=70, contient=['Remise à nu : kube-1, kube-3 (à terminer)'])
+    x.attendu(['wipe-node'])
+    x.redemarrer('kube-1', 1)
+    x.regler(decalage=4000)
+    x.lancer('reconstruire', '--reprendre', *NOUVELLE, contient=['Remise à nu : kube-1 (à terminer)', 'RECETTE RÉUSSIE'])
+    x.attendu(PREUVES, ['wipe-node'], PREPARATION, CONSTRUCTION, RECETTE)
 
 
 def heure():
@@ -287,7 +447,8 @@ def main():
     if os.geteuid() == 0:
         sys.exit('Lancer ce test sans être root.')
     heure()
-    choix = [s for s in (succes, remise_a_nu, vierge, refus, reprise_demontage, coupure_demontage, reprises_construction, fenetre)
+    choix = [s for s in (succes, remise_a_nu, vierge, refus, reprise_demontage, coupure_demontage, reprises_construction, fenetre,
+                         fenetre_joindre, fenetre_partielle, remise_a_nu_coupee)
              if not sys.argv[1:] or s.__name__ in sys.argv[1:]]
     with TemporaryDirectory(prefix='cluster-') as nom, ThreadPoolExecutor(4) as pool:
         base = Path(nom)

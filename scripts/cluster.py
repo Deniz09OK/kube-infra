@@ -11,6 +11,7 @@ scripts/cluster-noeud.sh, dans des sessions SSM interactives. Documentation : RE
 """
 import argparse
 import base64
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import getpass
 import hashlib
@@ -36,6 +37,7 @@ RACINE = Path(__file__).resolve().parents[1]
 JOURNAUX = RACINE / '.cluster' / 'journaux'
 ORDRE = ('kube-2', 'kube-3', 'kube-1')  # Démontage et préparation : le control plane en dernier.
 WORKERS = ORDRE[:2]
+RENOUVELER = ':nouvelle-fenetre'  # Ajouté au nom du cluster dans la confirmation.
 RUNBOOK = 'docs/SEC-65-cutover.md#4-arrêt-réconciliation-et-reprise'
 MARQUEURS_CP = {
     '/etc/kubernetes/admin.conf', '/etc/kubernetes/kubelet.conf', '/etc/kubernetes/manifests/kube-apiserver.yaml',
@@ -44,6 +46,7 @@ MARQUEURS_CP = {
 MARQUEURS_WORKER = {
     '/etc/kubernetes/kubelet.conf', '/etc/kubernetes/pki/ca.crt', '/var/lib/kubelet/config.yaml',
     '/var/lib/kubelet/kubeadm-flags.env', '/var/lib/kubelet/pki/kubelet-client-current.pem'}
+SONDE = ('BOOT', 'EPOCH', 'KUBELET', 'UNITE', 'CONTENEURS', 'RPM', 'DOSSIER', 'CLE', 'JOURNAL', 'NU', 'SONDE')  # Toujours rendues.
 # Aucun secret n'est censé sortir des VM ; ce filtre protège les journaux si une commande en affichait un.
 SECRETS = (
     (re.compile(r'-----BEGIN ([A-Z ]*PRIVATE KEY|CMS)-----.*?-----END \1-----', re.S), r'[\1 masqué]'),
@@ -194,6 +197,20 @@ def session(cfg, nom, script, limite):
 
 # ------------------------------------------------------------------ étapes
 
+def lignee(plan):
+    """Le plan, puis ceux dont il a renouvelé la fenêtre."""
+    while plan:
+        yield plan
+        plan = plan.get('renews')
+
+
+def extraire(motif, sortie, quoi, options=0):
+    trouve = re.search(motif, sortie, options)
+    if not trouve:
+        raise Refus(f'{quoi} : réponse incomplète de la VM')
+    return trouve
+
+
 def b64(objet):
     texte = objet if isinstance(objet, str) else json.dumps(objet)
     return base64.b64encode(texte.encode()).decode()
@@ -258,8 +275,9 @@ class Cluster:
             lu = {}
             for cle, val in re.findall(r'^@([A-Z]+) (.*)$', sortie, re.M):
                 lu.setdefault(cle, []).append(val.strip())
-            if 'SONDE' not in lu:
-                raise Refus(f'{nom} : sonde incomplète')
+            manque = [cle for cle in SONDE if not lu.get(cle, [''])[0]]
+            if manque:
+                raise Refus(f'{nom} : sonde incomplète ({", ".join(manque)}), état inconnu')
             etats[nom] = Etat(nom, lu)
         return etats
 
@@ -270,6 +288,8 @@ class Cluster:
         noeuds, heures, ca = {}, [], set()
         for nom in sorted(ORDRE):
             lu = dict(re.findall(r'^@([A-Z]+) (\S+)\s*$', self.etape(nom, ['cles']), re.M))
+            if not {'PUB', 'BOOT', 'UUID', 'RACINE', 'CA', 'EPOCH'} <= set(lu):
+                raise Refus(f'{nom}, cles : réponse incomplète de la VM')
             ip = self.cfg.ip(nom)
             if ip not in noms:
                 raise Refus(f'{nom} ({ip}) absent de l\'API du cluster à démonter')
@@ -286,6 +306,15 @@ class Cluster:
             self.plan['accepted_data_loss'] = accord
         self.recus = {}
         print(f'Campagne {self.plan["run_id"]}, fenêtre d\'une heure.')
+
+    def renouveler(self, etats):
+        """Même campagne, nouvelle heure et boots actuels. Le plan précédent reste dedans : chaque VM vérifie que rien
+        d'autre ne change. Les reçus repartent de zéro, donc chaque nœud démonté est de nouveau contrôlé."""
+        debut = min(int(e.un('EPOCH')) for e in etats.values())
+        noeuds = {n: {**v, 'boot': etats[n].un('BOOT')} for n, v in self.plan['nodes'].items()}
+        self.plan = {**self.plan, 'renews': self.plan, 'not_before': debut, 'not_after': debut + 3600, 'nodes': noeuds}
+        self.recus = {}
+        print(f'Campagne {self.plan["run_id"]}, nouvelle fenêtre d\'une heure.')
 
     def liberer(self, nom, exclus, pods):
         noms = {n: self.plan['nodes'][n]['kubelet_name'] for n in ORDRE}
@@ -318,12 +347,14 @@ class Cluster:
 
     def joindre(self, nom):
         """Clé éphémère sur le worker, jeton de 10 min sur kube-1 : seule l'enveloppe chiffrée transite."""
-        certificat = re.search(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\n', self.etape(nom, ['paire']), re.S)[0]
+        certificat = extraire(r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----\n', self.etape(nom, ['paire']),
+                              f'{nom}, paire', re.S)[0]
         self.phase('kube-1', 'join-token')
         sortie = self.etape('kube-1', ['enveloppe'], CERTIFICAT=b64(certificat))
-        enveloppe = re.search(r'-----BEGIN CMS-----.*?-----END CMS-----\n', sortie, re.S)[0]
+        enveloppe = extraire(r'-----BEGIN CMS-----.*?-----END CMS-----\n', sortie, 'kube-1, enveloppe', re.S)[0]
+        ca = extraire(r'^@CA ([0-9a-f]{64})\s*$', sortie, 'kube-1, empreinte de la CA', re.M)[1]
         self.etape(nom, ['deposer_jeton'], ENVELOPPE=b64(enveloppe))
-        self.phase(nom, 'worker', EMPREINTE_CA=re.search(r'^@CA ([0-9a-f]{64})', sortie, re.M)[1])
+        self.phase(nom, 'worker', EMPREINTE_CA=ca)
 
     def construire(self, vides, remise_a_nu, prepares):
         for nom in (n for n in ORDRE if n in vides and n in remise_a_nu):
@@ -361,9 +392,11 @@ class Etat:
         interdits = {'/etc/kubernetes/bootstrap-kubelet.conf'} | (MARQUEURS_CP - MARQUEURS_WORKER if nom in WORKERS else set())
         actif = self.un('KUBELET') == 'active'
         self.traces = [*sorted(marqueurs), *(['kubelet actif'] if actif else []), *(f'port {p}' for p in self.tous('PORT')),
-                       *(['conteneurs présents'] if self.un('CONTENEURS', '0') != '0' else [])]
+                       *({'0': [], 'inconnu': ['conteneurs non lus : containerd en panne']}.get(
+                           self.un('CONTENEURS'), ['conteneurs présents']))]
         self.forme = ('vide' if not self.traces else
-                      'cluster' if actif and requis <= marqueurs and not marqueurs & interdits else 'partiel')
+                      'cluster' if actif and requis <= marqueurs and not marqueurs & interdits
+                      and self.un('CONTENEURS') != 'inconnu' else 'partiel')
         self.journal, self.nu = self.un('JOURNAL'), self.un('NU')
         self.plan = json.loads(base64.b64decode(self.un('PLAN'))) if 'PLAN' in lu else None
         self.recus = json.loads(base64.b64decode(self.un('RECUS'))) if 'RECUS' in lu else {}
@@ -386,8 +419,8 @@ def decider(etats, reprendre):
     for e in etats.values():
         if e.tous('OCCUPE'):
             raise Refus(f'{e.nom} : une exécution est déjà en cours. Attendre sa fin, puis relancer « controle ».')
-        if 'ouvert' in (e.journal, e.nu):
-            raise Refus(f'{e.nom} : démontage ou remise à nu interrompu en cours d\'action. Ne rien relancer, suivre {RUNBOOK}')
+        if e.journal == 'ouvert' or e.nu == 'ouvert' and e.journal != 'termine':
+            raise Refus(f'{e.nom} : démontage interrompu en cours d\'action. Ne rien relancer, suivre {RUNBOOK}')
         if e.forme == 'partiel':
             raise Refus(f'{e.nom} : état partiel, ni cluster complet ni VM sans cluster ({", ".join(e.traces)}). '
                         f'Aucun nettoyage automatique, suivre {RUNBOOK}')
@@ -395,7 +428,10 @@ def decider(etats, reprendre):
             raise Refus('kube-1 : API non lue, présence de données inconnue')
         if e.journal == 'termine' and not e.plan:
             raise Refus(f'{e.nom} : plan de la campagne précédente introuvable sur la VM')
-        if e.tous('RESTE') and not reprendre:
+        if e.nu == 'ouvert' and (e.forme != 'vide' or not reprendre):
+            raise Refus(f'{e.nom} : remise à nu interrompue. ' + (
+                'La terminer avec « reconstruire --reprendre ».' if e.forme == 'vide' else f'Un cluster est présent, suivre {RUNBOOK}'))
+        if e.tous('RESTE') and not reprendre and e.journal == 'termine':
             raise Refus(f'{e.nom} : fichiers d\'une exécution précédente ({", ".join(e.tous("RESTE"))}). Utiliser --reprendre.')
     formes = {e.forme for e in etats.values()}
     sans_journal = {e.journal for e in etats.values()} == {'absent'}
@@ -430,16 +466,81 @@ def avertir_heure(epoch):
               'Un démontage coupé par cet arrêt ne se reprend pas tout seul.')
 
 
-def confirmer(cfg, option):
+@dataclass
+class Suite:
+    """Ce que « reconstruire » fera, d'après les états constatés."""
+    vides: set
+    a_demonter: set
+    prepares: set    # Vides, mais la préparation est finie : à joindre seulement.
+    nus: set         # À remettre à nu si --remise-a-nu.
+    a_terminer: set  # Remise à nu commencée puis coupée : toujours terminée.
+    renouveler: bool
+
+
+def prevoir(c, etats, mode, args):
+    """Choisit le plan de la campagne et ce qui reste à faire. Lecture seule."""
+    vides = {n for n, e in etats.items() if e.forme == 'vide'}
+    a_demonter = {n for n, e in etats.items() if e.forme == 'cluster' and (mode == 'complet' or e.journal == 'absent')}
+    plans = [e.plan for e in etats.values() if e.plan]
+    c.plan, c.recus = None, {}
+    if mode == 'reprise' and not plans:
+        a_demonter = set()  # Départ de VM vierges : un nœud déjà construit est gardé.
+    elif mode == 'reprise':
+        c.plan = max(plans, key=lambda p: len(list(lignee(p))))
+        if any(p not in lignee(c.plan) for p in plans):
+            raise Refus(f'Les nœuds n\'ont pas le même plan de campagne, suivre {RUNBOOK}')
+        for e in etats.values():
+            if e.plan == c.plan:  # Un reçu ne vaut que pour le plan qu'il signe.
+                c.recus |= e.recus
+        if any(e.un('SRC') != f'src-{c.cfg.sha}' for e in etats.values()):
+            raise Refus('La campagne a commencé avec un autre SHA : se replacer dessus (git switch --detach SHA).')
+        if sorted(c.plan.get('accepted_data_loss', [])) != sorted(args.accepter_perte):
+            raise Refus('Reprendre avec les mêmes options --accepter-perte.')
+    perime = bool(c.plan) and any(int(e.un('EPOCH')) >= c.plan['not_after'] or e.un('BOOT') != c.plan['nodes'][n]['boot']
+                                  for n, e in etats.items())
+    # kube-1 n'est construit qu'après la fin de « prepare » sur les trois nœuds. Un kubelet démasqué ne le prouve pas.
+    prepares = vides if perime and etats['kube-1'].forme == 'cluster' and 'kube-1' not in a_demonter else set()
+    if args.remise_a_nu and mode == 'vierge':
+        raise Refus('Aucun cluster démonté par cette commande : la remise à nu exige un démontage prouvé.')
+    # La trace d'une remise à nu précédente est archivée avec sa campagne : un nœud à démonter est toujours concerné.
+    nus = a_demonter | {n for n in vides if etats[n].nu != 'termine' and etats[n].un('UNITE') == 'masked'}
+    a_terminer = {n for n in vides if etats[n].nu == 'ouvert'}
+    refus_rpm = [f'{n} ({etats[n].un("RPM")})' for n in sorted(nus - a_terminer) if etats[n].un('RPM') != 'ok']
+    if refus_rpm and args.remise_a_nu:
+        raise Refus(f'Remise à nu impossible : {" ; ".join(refus_rpm)}. Rien n\'a été touché. Reconstruire sans --remise-a-nu.')
+    if refus_rpm:
+        print(f'À savoir : --remise-a-nu serait refusée : {" ; ".join(refus_rpm)}')
+    renouveler = perime and bool(a_demonter or vides - prepares)
+    if renouveler and vides | a_demonter != set(ORDRE):
+        raise Refus('Nouvelle fenêtre impossible : des nœuds sont déjà reconstruits alors que kube-1 est vide, '
+                    f'suivre {RUNBOOK}')
+    return Suite(vides, a_demonter, prepares, nus, a_terminer, renouveler)
+
+
+def confirmer(attendu, option):
     if option is None:
         if not sys.stdin.isatty():
-            raise Refus(f'Confirmation absente : ajouter --confirmer {cfg.cluster}')
-        option = input(f'Taper le nom du cluster ({cfg.cluster}) pour continuer : ').strip()
-    if option != cfg.cluster:
-        raise Refus('Confirmation incorrecte.')
+            raise Refus(f'Confirmation absente : ajouter --confirmer {attendu}')
+        option = input(f'Taper {attendu} pour continuer : ').strip()
+    if option != attendu:
+        raise Refus(f'Confirmation incorrecte, attendu : {attendu}')
 
 
-def controler(c, reprendre=False, accord=()):
+def constater(c, args):
+    """Sonde les trois VM et décide. Toute erreur de lecture est un refus."""
+    etats = c.sonder()
+    print(*etats.values(), sep='\n')
+    if not etats['kube-1'].tous('PUBLIE'):
+        raise Refus(f'Le SHA {c.cfg.sha} n\'est pas téléchargeable depuis github.com/{c.cfg.depot} : le publier d\'abord.')
+    donnees = sorted(set(etats['kube-1'].tous('DONNEE')) - set(args.accepter_perte))
+    if donnees:
+        raise Refus(f'Données présentes : {", ".join(donnees)}. La reconstruction les détruirait. '
+                    'Suivre docs/SEC-65-avec-donnees.md.')
+    mode = decider(etats, args.reprendre)
+    return etats, mode, prevoir(c, etats, mode, args)
+
+
+def controler(c, args):
     """Partie en lecture seule, commune à « controle » et « reconstruire »."""
     cfg = c.cfg
     for outil in ('aws', 'session-manager-plugin'):
@@ -448,78 +549,60 @@ def controler(c, reprendre=False, accord=()):
     print(f'Cluster {cfg.cluster}, profil AWS {cfg.profil}, région {cfg.region}\nSHA {cfg.sha}')
     if git('status', '--porcelain').strip():
         raise Refus('Le dépôt local contient des modifications non commitées : le code exécuté doit être celui du SHA.')
-    etats = c.sonder()
-    print(*etats.values(), sep='\n')
-    if not etats['kube-1'].tous('PUBLIE'):
-        raise Refus(f'Le SHA {cfg.sha} n\'est pas téléchargeable depuis github.com/{cfg.depot} : le publier d\'abord.')
-    donnees = sorted(set(etats['kube-1'].tous('DONNEE')) - set(accord))
-    if donnees:
-        raise Refus(f'Données présentes : {", ".join(donnees)}. La reconstruction les détruirait. '
-                    'Suivre docs/SEC-65-avec-donnees.md.')
-    mode = decider(etats, reprendre)
+    etats, mode, suite = constater(c, args)
     avertir_heure(int(etats['kube-1'].un('EPOCH')))
-    return etats, mode
+    if suite.a_demonter and etats['kube-1'].tous('LOCAL'):
+        print('Stockage hors PV, que rien ne protège (emptyDir est effacé ; hostPath et nfs restent, sans être sauvegardés) :',
+              *sorted(etats['kube-1'].tous('LOCAL')), sep='\n  ')
+    if suite.renouveler:
+        print(f'FENÊTRE PASSÉE OU VM REDÉMARRÉE depuis le début de la campagne {c.plan["run_id"]}. Une nouvelle heure sera ouverte '
+              'pour la même campagne, après un nouveau contrôle de chaque nœud démonté. Journaux et clés sont gardés.\n'
+              f'Confirmation propre à ce cas : {cfg.cluster}{RENOUVELER}')
+    return etats, mode, suite
 
 
 # ------------------------------------------------------------------ commandes
 
 def controle(c, args):
-    _, mode = controler(c, args.reprendre, args.accepter_perte)
+    _, mode, _ = controler(c, args)
     print({'complet': 'Prêt : « reconstruire » démontera ce cluster puis le reconstruira.',
            'vierge': 'Prêt : aucun cluster constaté, « reconstruire » passera directement à la préparation.',
            'reprise': 'Prêt : « reconstruire --reprendre » continuera la reconstruction interrompue.'}[mode])
 
 
 def reconstruire(c, args):
-    etats, mode = controler(c, args.reprendre, args.accepter_perte)
-    vides = {n for n, e in etats.items() if e.forme == 'vide'}
-    a_demonter = {n for n, e in etats.items() if e.forme == 'cluster' and (mode == 'complet' or e.journal == 'absent')}
-    if mode == 'reprise':
-        if not any(e.plan for e in etats.values()):
-            a_demonter = set()  # Départ de VM vierges : un nœud déjà construit est gardé.
-        else:
-            c.plan = next(e.plan for e in etats.values() if e.plan)
-            for e in etats.values():
-                c.recus |= e.recus
-            if any(e.un('SRC') != f'src-{c.cfg.sha}' for e in etats.values()):
-                raise Refus('La campagne a commencé avec un autre SHA : se replacer dessus (git switch --detach SHA).')
-            if sorted(c.plan.get('accepted_data_loss', [])) != sorted(args.accepter_perte):
-                raise Refus('Reprendre avec les mêmes options --accepter-perte.')
-    if args.remise_a_nu and mode == 'vierge':
-        raise Refus('Aucun cluster démonté par cette commande : la remise à nu exige un démontage prouvé.')
-    # Hors fenêtre ou après un redémarrage, prepare refuse ; un nœud déjà préparé peut encore être joint.
-    perime = c.plan and any(int(e.un('EPOCH')) >= c.plan['not_after'] or e.un('BOOT') != c.plan['nodes'][n]['boot']
-                            for n, e in etats.items())
-    prepares = {n for n in vides if perime and etats[n].un('UNITE') == 'loaded'}
-    if perime and (a_demonter or vides - prepares):
-        raise Refus(f'La fenêtre d\'une heure est passée ou une VM a redémarré avant la fin de la préparation, suivre {RUNBOOK}')
-    nus = {n for n in ORDRE if etats[n].nu == 'absent' and (n in a_demonter or etats[n].un('UNITE') == 'masked')}
-    print('À DÉMONTER, sans retour possible : ' + (', '.join(sorted(a_demonter)) or 'rien'))
-    print('Remise à nu : ' + ((', '.join(sorted(nus)) or 'déjà faite') if args.remise_a_nu else 'non demandée'))
-    confirmer(c.cfg, args.confirmer)
+    etats, mode, suite = controler(c, args)
+    nus = suite.a_terminer | (suite.nus if args.remise_a_nu else set())
+    print('À DÉMONTER, sans retour possible : ' + (', '.join(sorted(suite.a_demonter)) or 'rien'))
+    print('Remise à nu : ' + (', '.join(n + ' (à terminer)' * (n in suite.a_terminer) for n in sorted(nus)) or
+                              ('déjà faite' if args.remise_a_nu else 'non demandée')))
+    confirmer(c.cfg.cluster + RENOUVELER * suite.renouveler, args.confirmer)
 
     manifeste = c.cfg.manifeste()
     for nom in sorted(ORDRE):
         c.etape(nom, ['deposer'], 900, MANIFESTE=manifeste)
+    for nom in (n for n in sorted(ORDRE) if mode == 'reprise' or etats[n].tous('RESTE')):
+        c.etape(nom, ['nettoyer_transfert'])
     if mode == 'complet':
         for nom in (n for n in sorted(ORDRE) if etats[n].journal == 'termine'):
             c.recus = etats[nom].recus
             c.phase(nom, 'archive-campaign', plan=etats[nom].plan)
         c.nouveau_plan(etats, args.accepter_perte)
-    elif mode == 'reprise':
-        for nom in sorted(ORDRE):
-            c.etape(nom, ['nettoyer_transfert'])
-        if 'kube-1' not in vides and 'kube-1' not in a_demonter:
-            c.etape('kube-1', ['revoquer'])
-    if a_demonter:
-        # Un nœud démonté dont le reçu s'est perdu avec la session : le contrôle le redonne.
-        for nom in (n for n in WORKERS if n in vides and n not in c.recus):
-            c.phase(nom, 'verify-teardown-worker')
-        c.demonter(a_demonter)
-    elif c.plan and vides - prepares:
-        for nom in (n for n in ORDRE if n not in c.recus):
+    elif suite.renouveler:
+        # L'état a pu changer depuis la question : il est relu, et doit mener à la même décision.
+        etats, _, relu = constater(c, args)
+        if relu != suite:
+            raise Refus('L\'état des VM a changé depuis la confirmation. Relancer « controle --reprendre ».')
+        c.renouveler(etats)
+    if mode == 'reprise' and 'kube-1' not in suite.vides | suite.a_demonter:
+        c.etape('kube-1', ['revoquer'])
+    if c.plan and (suite.a_demonter or suite.vides - suite.prepares):
+        # Reçu perdu avec la session, ou fenêtre renouvelée : chaque nœud démonté est contrôlé et redonne sa preuve.
+        for nom in (n for n in ORDRE if n in suite.vides and n not in c.recus):
             c.phase(nom, 'verify-teardown-' + ('worker' if nom in WORKERS else 'control-plane'))
-    c.construire(vides | a_demonter, nus if args.remise_a_nu else set(), prepares)
+    if suite.a_demonter:
+        c.demonter(suite.a_demonter)
+    c.construire(suite.vides | suite.a_demonter, nus, suite.prepares)
 
 
 def recette(c, _):
@@ -563,10 +646,10 @@ def main():
         p.set_defaults(fonction=fonction)
         if fonction in (controle, reconstruire):
             p.add_argument('--reprendre', action='store_true', help='continuer une reconstruction interrompue')
+            p.add_argument('--remise-a-nu', action='store_true', help='après démontage, retirer aussi paquets, images et configuration')
             p.add_argument('--accepter-perte', action='append', default=[], metavar='NOM',
                            help='objet dont la perte est acceptée, sauvegarde vérifiée (docs/SEC-65-avec-donnees.md)')
         if fonction is reconstruire:
-            p.add_argument('--remise-a-nu', action='store_true', help='après démontage, retirer aussi paquets, images et configuration')
             p.add_argument('--confirmer', metavar='CLUSTER', help='nom du cluster, à la place de la question')
         if fonction is kubeconfig:
             p.add_argument('--fichier', help='défaut : ~/.kube/<cluster>.conf')

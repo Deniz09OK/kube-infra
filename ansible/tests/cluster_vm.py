@@ -11,9 +11,11 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import signal
 import subprocess
 import sys
+import time
 
 NOM = Path(sys.argv[0]).name
 ARGS = sys.argv[1:]
@@ -68,7 +70,7 @@ def installer(noeud, etat):
     for i in range(6 if noeud == 'kube-1' else 3):
         (pods / str(i)).mkdir(exist_ok=True)
     etat['noeuds'][noeud] = {'kubelet': 'active', 'unite': 'loaded', 'containerd': 'active', 'pods': 6 if noeud == 'kube-1' else 3,
-                             'restes': 1, 'pret': True}
+                             'restes': 1, 'pret': True, 'paquets': True}
 
 
 def vider(noeud, etat):
@@ -104,7 +106,8 @@ def systemctl():
     unite = ARGS[-1]
     if ARGS[0] == 'show':
         cle = 'kubelet' if unite == 'kubelet.service' else 'containerd'
-        return print({'ActiveState': n[cle], 'LoadState': n['unite']}[ARGS[2]])
+        return print({'ActiveState': n[cle], 'LoadState': n['unite'] if cle == 'kubelet' else
+                      'loaded' if n.get('paquets') else 'not-found'}[ARGS[2]])
     if ARGS[0] in ('is-active', 'is-enabled'):
         return sys.exit(0 if n['kubelet'] == n['containerd'] == 'active' else 3)
     inconnu()
@@ -162,7 +165,7 @@ def objets(etat):
 def kubectl():
     ns, a = options(ARGS)
     etat = lire()
-    if not (R / 'kube-1/etc/kubernetes/admin.conf').exists():
+    if etat.get('panne_api') or not (R / 'kube-1/etc/kubernetes/admin.conf').exists():
         sys.exit('API absente')
     pods, noeuds = objets(etat)
     ligne = ' '.join(a)
@@ -221,6 +224,11 @@ def kubectl():
     elif a[:2] == ['get', 'pods'] and '--field-selector' in a:
         lister(['pod/' + p['metadata']['name'] for p in pods if 'spec.nodeName=' + p['spec']['nodeName'] in a])
     elif ligne == 'get pods -A -o json' or (ligne == 'get pods -o json' and ns == 'sec65-test'):
+        if etat.get('local'):
+            pods.append({'metadata': {'name': 'web-0', 'namespace': 'demo', 'ownerReferences': [{'kind': 'StatefulSet'}]}, 'spec': {
+                'nodeName': 'kube-2', 'containers': [{'env': [{'name': 'MDP', 'value': etat['motdepasse']}]}],
+                'volumes': [{'name': 'd', 'hostPath': {'path': '/srv/donnees'}}, {'name': 'tmp', 'emptyDir': {}}]},
+                'status': {'phase': 'Running', 'containerStatuses': [{'ready': True}]}})
         liste(pods if ns != 'sec65-test' else [p for p in pods if p['metadata']['name'].endswith('-0')])
     elif a[:2] == ['get', 'secrets'] and 'type=bootstrap.kubernetes.io/token' in a:
         lister(['secret/' + s for s in etat['jetons']])
@@ -245,6 +253,8 @@ def kubectl():
         print('10.96.0.9', end='')
     elif ligne == 'get secret argocd-initial-admin-secret -o json':
         print(json.dumps({'data': {'password': base64.b64encode(etat['motdepasse'].encode()).decode()}}))
+    elif ligne == 'get secret argocd-secret -o json':
+        print(json.dumps({'data': {'tls.crt': base64.b64encode(b'certificat').decode()}}))
     elif '--dry-run=server' in a:
         assert '--force-conflicts=false' in a
         sys.stdin.read()
@@ -258,6 +268,9 @@ def kubectl():
 def curl():
     url = next(a for a in ARGS if a.startswith('http'))
     etat = lire()
+    if '/api/v1' in url:  # Aucun appel Argo CD sans vérifier son certificat.
+        assert Path(ARGS[ARGS.index('--cacert') + 1]).read_text().strip() == 'certificat' and not {'-k', '-skf'} & set(ARGS)
+        assert url.startswith('https://argocd-server.argocd.svc/') and 'argocd-server.argocd.svc:443:10.96.0.9:443' in ARGS
     if 'codeload' in url:
         if etat['publie'] is False or not url.endswith(etat['sha']):
             sys.exit(22)
@@ -300,7 +313,14 @@ def ansible():
             extra |= json.loads(Path(v[1:]).read_text()) if v[0] == '@' else dict([v.split('=', 1)])
     plan, recus = extra.get('sec65_old_lab'), extra.get('sec65_worker_receipts', {})
     etatdir, journal, nu = Path('/var/lib/kube-sec65'), Path('/var/lib/kube-sec65/teardown.log'), Path('/var/lib/kube-sec65/wipe.log')
-    entete = 'BEGIN %s %s\n' % (hashlib.sha256(json.dumps(plan, sort_keys=True, separators=(',', ':')).encode()).hexdigest(), N)
+    vrai = runpy.run_path('ansible/roles/common/files/rebuild-teardown.py') if plan else {}
+    entetes = ['BEGIN %s %s\n' % (vrai['digest'](p), N) for p in vrai['lineage'](plan)] if plan else ['']
+    entete = entetes[0]
+
+    def signature(noeud, sorte):
+        """Un reçu vaut pour un nœud, une étape et ce plan exact, comme la vraie signature."""
+        return base64.b64encode(hashlib.sha512((noeud + sorte + entete[:70]).encode()).digest()).decode()
+
     marqueurs = [c for c in CP + WORKER if (Path('/') / c).exists()]
     faute = etat['faute'] if etat['faute'] and etat['faute'][:2] == [N, tag] else None
 
@@ -324,9 +344,23 @@ def ansible():
         ecrire(etat)
         if tag.startswith('teardown'):
             journal.write_text(entete + 'STOP_KUBELET\n')
+        if tag == 'wipe-node':
+            nu.write_text(entete + 'STOP_CONTAINERD\n')
+            n['containerd'] = 'inactive'
+        if tag == 'prepare':  # Kubelet démasqué, puis plus rien.
+            n['unite'] = 'loaded'
+        ecrire(etat)
         os.kill(etat['pid_session'], signal.SIGKILL)
         sys.exit(1)
-    fini = journal.exists() and journal.read_text() == entete + 'COMPLETE\n'
+    def termine(fichier):
+        return fichier.exists() and fichier.read_text().startswith(tuple(entetes)) and fichier.read_text().endswith('\nCOMPLETE\n')
+
+    fini = termine(journal)
+    if plan and tag not in ('archive-campaign', 'enable-forwarding', 'control-plane', 'join-token', 'worker'):
+        exiger(plan['not_before'] <= time.time() + etat.get('decalage', 0) < plan['not_after'], 'hors fenêtre SEC-65')
+        exiger(plan['nodes'][N]['boot'] == Path('/proc/sys/kernel/random/boot_id').read_text().strip(), 'VM, boot ou support différent')
+        exiger(all(recu == signature(*(('kube-1', 'donnees') if de == 'kube-1-donnees' else (de, 'demonte')))
+                   for de, recu in recus.items()), 'signature invalide')
     avant = {'kube-2': [], 'kube-3': ['kube-2'], 'kube-1': ['kube-2', 'kube-3']}[N]
     if tag == 'enable-forwarding':
         exiger(not marqueurs, 'cluster présent')
@@ -336,13 +370,14 @@ def ansible():
     if tag == 'prepare':
         exiger(not marqueurs and n.get('routage'), 'cluster présent ou routage absent')
         if etatdir.exists():
-            exiger(fini and set(IPS) <= set(recus), 'preuve manquante')
-        premier = n['unite'] != 'loaded'
-        n |= {'unite': 'loaded', 'containerd': 'active'}
+            exiger(fini and set(IPS) <= set(recus) and (not nu.exists() or termine(nu)), 'preuve manquante')
+            exiger(n['kubelet'] == 'inactive' or 'renews' in plan, 'kubelet inattendu avant préparation')
+        premier = n['unite'] != 'loaded' or not n.get('prepare') or n['kubelet'] != 'inactive'
+        n |= {'unite': 'loaded', 'containerd': 'active', 'kubelet': 'inactive', 'paquets': True, 'prepare': True}
         fin(5 if premier else 0)
     if tag == 'control-plane':
         if not marqueurs:
-            exiger(n['unite'] == 'loaded', 'non préparé')
+            exiger(n['unite'] == 'loaded' and n.get('prepare'), 'non préparé')
             etat |= {'argocd': False, 'app': None, 'jetons': [], 'zero': False, 'pv': '', 'pvc': '', 'cle': ''}
             installer(N, etat)
             fin(4)
@@ -358,13 +393,13 @@ def ansible():
             exiger('kube_discovery_ca_hash' not in extra, 'join inattendu')
             fin(0)
         jeton = Path('/run/kube-sec65.token')
-        exiger(n['unite'] == 'loaded' and jeton.read_text().strip() == etat['jeton'] and jeton.stat().st_mode & 0o777 == 0o600
+        exiger(n['unite'] == 'loaded' and n.get('prepare') and jeton.read_text().strip() == etat['jeton'] and jeton.stat().st_mode & 0o777 == 0o600
                and extra['kube_discovery_ca_hash'] == 'sha256:' + etat['empreinte_ca'], 'jeton ou CA non conforme')
         jeton.unlink()
         installer(N, etat)
         fin(5)
     exiger(plan and plan['nodes'][N]['private_ip'] == IPS[N], 'plan absent')
-    recu = 'SEC65_RECEIPT:' + base64.b64encode(hashlib.sha512((N + tag).encode()).digest()).decode()
+    recu = 'SEC65_RECEIPT:' + signature(N, 'donnees' if tag == 'verify-data-control-plane' else 'demonte')
     if tag == 'archive-campaign':
         exiger(fini and marqueurs, 'campagne non terminée')
         cible = etatdir / 'archive' / plan['run_id']
@@ -384,12 +419,12 @@ def ansible():
         vider(N, etat)
         fin(1, 'SEC65_TEARDOWN_COMPLETE')
     if tag.startswith('verify-teardown-'):
-        exiger(fini and n['unite'] == 'masked', 'démontage non terminé')
+        exiger(fini and (n['unite'] == 'masked' or nu.exists() or n['unite'] == 'loaded' and 'renews' in plan), 'démontage non terminé')
         fin(0, recu)
     if tag == 'wipe-node':
-        exiger(fini and set(IPS) <= set(recus) and n['unite'] == 'masked' and not nu.exists(), 'démontage non prouvé')
-        nu.write_text(entete + 'COMPLETE\n')
-        n |= {'unite': 'not-found', 'containerd': 'inactive'}
+        exiger(fini and set(IPS) <= set(recus) and n['unite'] == 'masked' and not termine(nu), 'démontage non prouvé')
+        nu.write_text((nu.read_text() + 'RESUME\n' if nu.exists() else entete) + 'COMPLETE\n')
+        n |= {'unite': 'not-found', 'containerd': 'inactive', 'paquets': False}
         fin(1, 'SEC65_NODE_WIPED')
     inconnu()
 
@@ -419,10 +454,24 @@ def divers():
         ports = {'kube-1': (6443, 2379, 2380, 10250)}.get(N, (10250,)) if n['kubelet'] == 'active' else ()
         print('\n'.join(f'LISTEN 0 4096 *:{p} *:*' for p in (22, *ports)))
     elif NOM == 'ctr':
+        if n.get('panne_cri'):
+            sys.exit('ctr: connexion refusée')
         print('x\n' * n['pods'], end='')
+    elif NOM == 'date':
+        assert ARGS == ['+%s'], ARGS
+        print(int(time.time()) + lire().get('decalage', 0))
+    elif NOM == 'rpm':
+        noms = ['kubeadm', 'kubelet', 'kubectl', 'cri-tools', 'kubernetes-cni', 'containerd', 'runc'] if n.get('paquets') else []
+        if ARGS[0] == '-qa':
+            return lister(['bash', *noms])
+        assert ARGS == ['-e', '--test', *noms], ARGS  # Jamais un vrai retrait.
+        if n.get('dependant'):
+            sys.exit('error: Failed dependencies:\n\tcontainerd is needed by (installed) docker-25.0.8-1.aarch64')
     elif NOM == 'findmnt':
         print('259:1' if 'MAJ:MIN' in ARGS else '/mnt/efs')
     elif NOM == 'pgrep':
+        if ARGS[0] == '-x':
+            sys.exit(0 if n.get('shim') else 1)
         sys.exit(0 if lire().get('occupe') else 1)
     elif NOM == 'sleep':
         pass  # Les attentes de cluster-noeud.sh ne servent à rien ici.
@@ -432,9 +481,7 @@ def divers():
         if ARGS[:2] == ['kubeconfig', 'user']:
             assert '--validity-period' in ARGS
             print(f'server: https://10.0.0.98:6443\nclient-key-data: {lire()["motdepasse"]}')
-        elif n['unite'] == 'not-found':
-            sys.exit(127)
-        else:
+        elif n.get('paquets'):  # Sinon rien : ce double reste dans le PATH quand kubeadm n'est pas installé.
             print('v1.37.4')
 
 
