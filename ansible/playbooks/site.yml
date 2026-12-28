@@ -6,7 +6,8 @@
   any_errors_fatal: true
   vars:
     sec65_transition_phases: [teardown-worker, verify-teardown-worker, preflight-teardown-control-plane,
-                              teardown-control-plane, verify-teardown-control-plane]
+                              teardown-control-plane, verify-teardown-control-plane,
+                              verify-data-control-plane, archive-campaign]
   pre_tasks:
     - name: Exiger une phase explicite et un seul nœud local
       ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
@@ -134,7 +135,8 @@
 
     - name: Appliquer ou vérifier le démontage séquentiel SEC-65
       ansible.builtin.import_tasks: ../roles/common/tasks/rebuild-teardown.yml
-      tags: [never, teardown-worker, verify-teardown-worker, teardown-control-plane, verify-teardown-control-plane]
+      tags: [never, teardown-worker, verify-teardown-worker, teardown-control-plane, verify-teardown-control-plane,
+             verify-data-control-plane, archive-campaign]
 
     - name: Contrôler la disposition locale kube-1 sans démontage
       ansible.builtin.import_tasks: ../roles/control_plane/tasks/teardown_preflight.yml

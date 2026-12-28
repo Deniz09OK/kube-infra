@@ -2,6 +2,7 @@
 """Exercise the teardown tags in a private network namespace, without sudo or host writes."""
 
 import base64
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -27,9 +28,9 @@ def command(*args):
     return sp.check_output(args, stderr=sp.PIPE)
 
 
-def make_plan(root):
-    plan = WORKER['plan'](root)
-    plan['run_id'] = 'd0000000-0000-0000-0000-000000000001'
+def make_plan(root, version='1.30.14', run=1):
+    plan = WORKER['plan'](root, version)
+    plan['run_id'] = f'd0000000-0000-0000-0000-00000000000{run}'
     for node, ip in zip(plan['nodes'].values(), (IP, '10.0.0.212', '10.0.0.213')):
         node['private_ip'] = ip
         os_key = root / node['uuid']
@@ -41,9 +42,64 @@ def make_plan(root):
 
 def place_key(root, control, plan, node):
     location = root / 'var/lib/kube-sec65'
-    location.mkdir(mode=0o700, parents=True)
+    location.mkdir(mode=0o700, parents=True, exist_ok=True)
     shutil.copyfile(control / plan['nodes'][node]['uuid'], location / 'attest.key')
     (location / 'attest.key').chmod(0o600)
+
+
+def signed(control, plan, node, state='COMPLETE'):
+    """Receipt of another node, with the documented format and the real OpenSSL."""
+    canonical = json.dumps(plan, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()
+    data = control / 'material'
+    data.write_text(f'SEC65/v1\n{sha256(canonical).hexdigest()}\n{node}\n{state}\n')
+    return base64.b64encode(command('/usr/bin/openssl', 'pkeyutl', '-sign', '-inkey', str(control / plan['nodes'][node]['uuid']),
+                                    '-rawin', '-in', str(data))).decode()
+
+
+def make_cp(root, case, control, plan):
+    CP['make'](root, case)
+    modern = plan['cluster_version'] == '1.37.4'
+    CP['write'](root / 'var/lib/etcd/member/wal/0000000000000000-0000000000000000.wal', 'wal')
+    CP['write'](root / 'var/lib/etcd/member/wal/1.tmp', '')  # Tampon alterné par etcd (0.tmp ou 1.tmp).
+    CP['write'](root / 'proc/412/environ', 'PATH=/usr/bin\0')
+    cli = root / 'proc/412/cmdline'
+    cli.write_text(cli.read_text() + '--client-cert-auth=true\0--cert-file=/etc/kubernetes/pki/etcd/server.crt\0'
+                   '--key-file=/etc/kubernetes/pki/etcd/server.key\0--trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\0'
+                   + ('--feature-gates=InitialCorruptCheck=true\0--watch-progress-notify-interval=5s\0' if modern else
+                      '--experimental-initial-corrupt-check=true\0--experimental-watch-progress-notify-interval=5s\0'))
+    (root / 'proc/412/fd').mkdir()
+    (root / 'proc/412/fd/8').symlink_to('socket:[12345]')
+    CP['write'](root / 'proc/net/tcp', 'head\n 0: 0100007F:094B 00000000:0000 0A 0:0 00:0 0 0 0 12345\n')
+    CP['write'](root / 'proc/net/tcp6', 'head\n')
+    for n, label in enumerate(('kube-scheduler', 'kube-controller-manager', 'kube-apiserver', 'etcd'), 1):
+        pod = root / f'var/lib/kubelet/pods/{str(n) * 32}'
+        for log in ('113355aa', '99bbddff'):  # Instance courante et redémarrage antérieur.
+            CP['write'](pod / f'containers/{label}/{log}', '')
+            (pod / f'containers/{label}/{log}').chmod(0o666)
+        (pod / 'plugins').mkdir()
+    (root / 'var/lib/kubelet/checkpoints').mkdir(mode=0o700)
+    (root / 'var/lib/cni/networks').mkdir(parents=True)
+    if case == 'cni-lease':
+        CP['write'](root / 'var/lib/cni/networks/k8s-pod-network/10.0.0.9', '')
+    if case == 'unknown-pod-file':
+        CP['write'](root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/inconnu', '')
+    if modern:
+        WORKER['modern_kubelet'](root)
+    place_key(root, control, plan, 'kube-1')
+
+
+def rejoin(root):
+    """The host as left by `prepare` then a 1.37.4 join: running kubelet, journal and key still there."""
+    for path in ('etc/kubernetes/kubelet.conf', 'etc/kubernetes/pki/ca.crt', 'var/lib/kubelet/config.yaml',
+                 'var/lib/kubelet/kubeadm-flags.env', 'var/lib/kubelet/pki/kubelet-client-2026-12-01-00-00-00.pem'):
+        WORKER['write'](root / path, 'sentinel')
+    (root / 'etc/kubernetes/manifests').mkdir(exist_ok=True)
+    (root / 'var/lib/kubelet/checkpoints').mkdir(mode=0o700)
+    (root / 'var/lib/cni/networks').mkdir(parents=True)
+    (root / 'var/lib/kubelet/pki/kubelet-client-current.pem').symlink_to('kubelet-client-2026-12-01-00-00-00.pem')
+    WORKER['modern_kubelet'](root)
+    (root / 'fixture-stopped').unlink()
+    (root / 'fixture-actions').unlink()
 
 
 def proof(output):
@@ -72,6 +128,31 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
     pod_uids = {n: ident[:32] for n, ident in pod_ids.items()}
     events = root / 'fixture-actions'
     phase = root / 'etc/systemd/system/kubelet.service'
+    version = f'v{plan.get("cluster_version")}'
+
+    def kubectl(args):
+        conf = 'admin.conf' if cp_action else 'kubelet.conf'
+        head = ('/usr/bin/kubectl', f'--kubeconfig=/etc/kubernetes/{conf}', '--cache-dir=/dev/null', '--request-timeout=8s')
+        assert args[:4] == head, args
+        args = args[1:]
+        if args[3:] == ('get', 'node', plan['nodes'][node]['kubelet_name'], '-o=jsonpath={.status.nodeInfo.kubeletVersion}'):
+            return 'v1.36.0' if case == 'wrong-observed' else version
+        assert cp_action and args[3] == f'--server=https://{ip}:6443', args
+        if args[4:] == ('version', '-o', 'json'):
+            return json.dumps({'serverVersion': {'gitVersion': 'v1.36.0' if case == 'wrong-server' else version}})
+        everything = case.startswith('data-all')
+        # Exact argv: an output format on Secrets would make the API server send their contents.
+        if args[4:] == ('get', 'pv', '--no-headers'):
+            return 'pv-efs   8Gi   RWX   Retain   Bound   app/mysql   efs      3d\n' if everything or case == 'data-pv' else ''
+        if args[4:] == ('get', 'pvc', '-A', '--no-headers'):
+            return 'app   mysql   Bound   pv-efs   8Gi   RWX   efs      3d\n' if everything or case == 'data-pvc' else ''
+        assert args[4:] == ('get', 'secrets', '-A', '--show-labels', '--no-headers'), args
+        rows = 'kube-system   bootstrap-token-abcdef   bootstrap.kubernetes.io/token   6   3d   <none>\n'
+        if everything or case == 'data-key':
+            rows += 'kube-system   sealed-secrets-keyx7k2p   kubernetes.io/tls   2   3d   <none>\n'
+        if case == 'data-labelled-key':
+            rows += 'ops   restored   kubernetes.io/tls   2   3d   a=b,sealedsecrets.bitnami.com/sealed-secrets-key=active\n'
+        return rows
 
     class Double(base):
         def unit(self, name, *properties):
@@ -100,6 +181,8 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                 if args[1:] == ('stop', ns['UNIT']):
                     assert not cp_action or (root / 'var/lib/etcd/member/snap/db').exists()
                     (root / 'fixture-stopped').touch()
+                    # The 1.37 kubelet gracefully stops its pods API server, which unlinks the socket.
+                    (root / 'var/lib/kubelet/pods-api/pods-api.sock').unlink(missing_ok=True)
                     if case == 'interrupt':
                         os.kill(os.getpid(), signal.SIGTERM)
                 elif args[1:] == ('mask', ns['UNIT']):
@@ -111,11 +194,13 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                     raise AssertionError(args)
                 return ''
             if args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
-                return 'v1.30.14\n'
+                return 'v1.36.0\n' if case == 'wrong-binary' else version + '\n'
             if args == worker['WORKER_CONFIG'] and not cp_action:
                 return f'https://{ip}:6443\n{WORKER["PEM"]}'
             if args == worker['WORKER_CERT'] and not cp_action:
                 return f'subject=CN=system:node:{plan["nodes"][node]["kubelet_name"]},O=system:nodes\n'
+            if args[0] == '/usr/bin/kubectl':
+                return kubectl(args)
             if args == worker['CLEANUP']:
                 assert timeout == 60
                 self.alter(args)
@@ -166,7 +251,9 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                     data = {'header': header, 'members': [member] * (2 if case == 'multi-member' else 1)}
                 else:
                     assert op[-2:] == ('endpoint', 'status'), op
-                    data = [{'Endpoint': 'https://127.0.0.1:2379', 'Status': {'header': header, 'leader': 678}}]
+                    etcd = '3.5.15' if version == 'v1.30.14' or case == 'wrong-etcd' else '3.7.0'
+                    data = [{'Endpoint': 'https://127.0.0.1:2379',
+                             'Status': {'header': header, 'leader': 678, 'version': etcd}}]
             else:
                 assert (root / 'fixture-stopped').exists() and phase.is_symlink() and (root / 'var/lib/etcd/member/snap/db').is_file(), op
                 actions = [('stop', '-t', '10', container_ids[n]) for n in names]
@@ -224,7 +311,7 @@ def exercise():
                    ANSIBLE_DISPLAY_SKIPPED_HOSTS='false', PATH=f'{fake}:{os.environ["PATH"]}')
         variables = temp / 'vars.json'
 
-        def run(root, case, tag, node, inputs, rc, msg):
+        def run(root, case, tag, node, inputs, rc, msg, plan=plan):
             old = (ANSIBLE / TASK).read_text()
             assert old.count(PREFIX) == 1
             new = PREFIX.replace('  become: true\n', '').replace('      - /usr/bin/python3\n', f'      - {sys.executable}\n')
@@ -288,30 +375,7 @@ def exercise():
                 ('interrupt-after-cut', valid, 'résultat inconnu'),
                 ('success', valid, 'SEC65_TEARDOWN_COMPLETE')):
             root = temp / case
-            CP['make'](root, case)
-            CP['write'](root / 'var/lib/etcd/member/wal/0000000000000000-0000000000000000.wal', 'wal')
-            CP['write'](root / 'var/lib/etcd/member/wal/1.tmp', '')  # Tampon alterné par etcd (0.tmp ou 1.tmp).
-            CP['write'](root / 'proc/412/environ', 'PATH=/usr/bin\0')
-            cli = root / 'proc/412/cmdline'
-            cli.write_text(cli.read_text() + '--client-cert-auth=true\0--cert-file=/etc/kubernetes/pki/etcd/server.crt\0'
-                           '--key-file=/etc/kubernetes/pki/etcd/server.key\0--trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\0')
-            (root / 'proc/412/fd').mkdir()
-            (root / 'proc/412/fd/8').symlink_to('socket:[12345]')
-            CP['write'](root / 'proc/net/tcp', 'head\n 0: 0100007F:094B 00000000:0000 0A 0:0 00:0 0 0 0 12345\n')
-            CP['write'](root / 'proc/net/tcp6', 'head\n')
-            for n, label in enumerate(('kube-scheduler', 'kube-controller-manager', 'kube-apiserver', 'etcd'), 1):
-                pod = root / f'var/lib/kubelet/pods/{str(n) * 32}'
-                for log in ('113355aa', '99bbddff'):  # Instance courante et redémarrage antérieur.
-                    CP['write'](pod / f'containers/{label}/{log}', '')
-                    (pod / f'containers/{label}/{log}').chmod(0o666)
-                (pod / 'plugins').mkdir()
-            (root / 'var/lib/kubelet/checkpoints').mkdir(mode=0o700)
-            (root / 'var/lib/cni/networks').mkdir(parents=True)
-            if case == 'cni-lease':
-                CP['write'](root / 'var/lib/cni/networks/k8s-pod-network/10.0.0.9', '')
-            if case == 'unknown-pod-file':
-                CP['write'](root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/inconnu', '')
-            place_key(root, temp, plan, 'kube-1')
+            make_cp(root, case, temp, plan)
             if case != 'success':
                 run(root, case, 'teardown-control-plane', 'kube-1', inputs, 2, message)
                 assert (root / 'var/lib/etcd/member/snap/db').is_file() == (case != 'interrupt-after-cut'), case
@@ -333,6 +397,103 @@ def exercise():
                 assert 'FIXTURE-PREPARE' not in out
                 run(first, 'prepare-gate', 'prepare', 'kube-2', valid | {'kube-1': cp_proof}, 0, 'SEC65_PREPARE_UNMASKED')
                 run(first, 'prepare-replay', 'prepare', 'kube-2', valid | {'kube-1': cp_proof}, 0, 'SEC65_PREPARE_ALLOWED')
+
+        # 1.30.14 also refuses unapproved data before the etcd boundary, with the same tags and receipts.
+        root = temp / 'data-pv'
+        make_cp(root, 'data-pv', temp, plan)
+        run(root, 'data-pv', 'teardown-control-plane', 'kube-1', valid, 2, 'sans accord dans le plan : pv/pv-efs')
+        assert not (root / JOURNAL).exists() and (root / 'var/lib/etcd/member/snap/db').is_file()
+
+        replay(temp, run, plan, first)
+
+
+def replay(temp, run, old, host):
+    """Second campaign: dismantle the 1.37.4 cluster, starting with a host that went through the first one."""
+    control = temp / 'second'
+    control.mkdir()
+    plan = make_plan(control, '1.37.4', 2)
+    state = host / 'var/lib/kube-sec65'
+    kept = state / 'archive' / old['run_id']
+    before = {name: (state / name).read_bytes() for name in ('teardown.log', 'attest.key')}
+
+    def second(root, case, tag, node, inputs, rc, msg, approved=plan):
+        return run(root, case, tag, node, inputs, rc, msg, approved)
+
+    def untouched(root):
+        assert not (root / JOURNAL).exists() and not (root / 'fixture-actions').exists()
+
+    # Campaign change: only a finished campaign, on a rebuilt node, identified by its own plan.
+    second(host, 'archive-before-rebuild', 'archive-campaign', 'kube-2', {}, 2, 'nœud non reconstruit', old)
+    rejoin(host)
+    data = {'kube-1-donnees': signed(control, plan, 'kube-1', 'DATA')}
+    second(host, 'new-plan-over-old-journal', 'teardown-worker', 'kube-2', data, 2, 'journal existant')
+    second(host, 'archive-wrong-plan', 'archive-campaign', 'kube-2', {}, 2, 'différente ou non terminée')
+    assert not (state / 'archive').exists()
+    second(host, 'archive', 'archive-campaign', 'kube-2', {}, 0, 'SEC65_CAMPAIGN_ARCHIVED', old)
+    assert before == {name: (kept / name).read_bytes() for name in before}
+    assert (kept / 'attest.key').stat().st_mode & 0o777 == 0o600 and not (state / 'attest.key').exists()
+    second(host, 'archive-replay', 'archive-campaign', 'kube-2', {}, 2, 'différente ou non terminée', old)
+    # Interrupted between key and journal: the same command finishes the job.
+    (kept / 'teardown.log').rename(state / 'teardown.log')
+    second(host, 'archive-resume', 'archive-campaign', 'kube-2', {}, 0, 'SEC65_CAMPAIGN_ARCHIVED', old)
+    assert before == {name: (kept / name).read_bytes() for name in before}
+    place_key(host, temp, old, 'kube-2')
+    second(host, 'archived-campaign-replay', 'teardown-worker', 'kube-2', {}, 2, 'campagne déjà archivée', old)
+    second(host, 'reused-run-id', 'teardown-worker', 'kube-2', data, 2, 'campagne déjà archivée', plan | {'run_id': old['run_id']})
+    place_key(host, control, plan, 'kube-2')
+
+    # kube-1 inventories the data before the first worker goes.
+    tag = 'verify-data-control-plane'
+    for case, message in (('data-pv', 'pv/pv-efs'), ('data-pvc', 'pvc/app/mysql'),
+                          ('data-key', 'sealed-secrets-key/kube-system/sealed-secrets-keyx7k2p'),
+                          ('data-labelled-key', 'sealed-secrets-key/ops/restored'),
+                          ('wrong-binary', 'kubeadm attendu : v1.37.4'),
+                          ('wrong-observed', 'version observée du nœud différente du plan'),
+                          ('wrong-server', 'version observée de l’API différente du plan')):
+        root = control / case
+        make_cp(root, case, control, plan)
+        out = second(root, case, tag, 'kube-1', {}, 2, message)
+        assert 'SEC65_RECEIPT' not in out
+        # Same refusal at the last moment, with both workers already gone.
+        gone = {n: signed(control, plan, n) for n in ('kube-2', 'kube-3')}
+        second(root, case, 'teardown-control-plane', 'kube-1', gone, 2, message)
+        untouched(root)
+        assert (root / 'var/lib/etcd/member/snap/db').is_file()
+    for version in ('1.36.0', None):
+        second(root, f'version-{version}', tag, 'kube-1', {}, 2, 'hors liste fermée', plan | {'cluster_version': version})
+
+    cp = control / 'success'
+    make_cp(cp, 'success', control, plan)
+    data = {'kube-1-donnees': proof(second(cp, 'no-data', tag, 'kube-1', {}, 0, 'SEC65_RECEIPT:'))}
+    second(host, 'data-proof-missing', 'teardown-worker', 'kube-2', {}, 2, 'preuve manquante : kube-1-donnees')
+    second(host, 'data-proof-forged', 'teardown-worker', 'kube-2',
+           {'kube-1-donnees': signed(control, plan, 'kube-1')}, 2, 'signature invalide')
+    for case, message in (('wrong-binary', 'kubeadm attendu : v1.37.4'), ('wrong-observed', 'version observée du nœud')):
+        second(host, case, 'teardown-worker', 'kube-2', data, 2, message)
+    untouched(host)
+    second(host, 'worker-1.37.4', 'teardown-worker', 'kube-2', data, 0, 'SEC65_TEARDOWN_COMPLETE')
+    second(host, 'same-campaign-replay', 'teardown-worker', 'kube-2', data, 2, 'utiliser la vérification')
+    gone = {'kube-2': proof(second(host, 'worker-verify', 'verify-teardown-worker', 'kube-2', data, 0, 'SEC65_RECEIPT:'))}
+    gone['kube-3'] = signed(control, plan, 'kube-3')
+    root = control / 'wrong-etcd'
+    make_cp(root, 'wrong-etcd', control, plan)
+    second(root, 'wrong-etcd', 'teardown-control-plane', 'kube-1', gone, 2, 'version etcd observée hors profil')
+    untouched(root)
+    second(cp, 'control-plane-1.37.4', 'teardown-control-plane', 'kube-1', gone, 0, 'SEC65_TEARDOWN_COMPLETE')
+    assert not (cp / 'var/lib/etcd/member').exists() and not list((cp / 'var/lib/kubelet').iterdir())
+    gone['kube-1'] = proof(second(cp, 'control-plane-verify', 'verify-teardown-control-plane', 'kube-1', gone, 0, 'SEC65_RECEIPT:'))
+    second(host, 'prepare-second-campaign', 'prepare', 'kube-2', gone, 0, 'SEC65_PREPARE_UNMASKED')
+
+    # The accord names each object; a partial one is still a refusal.
+    names = ['pv/pv-efs', 'pvc/app/mysql', 'sealed-secrets-key/kube-system/sealed-secrets-keyx7k2p']
+    root = control / 'data-all'
+    make_cp(root, 'data-all', control, plan)
+    second(root, 'data-all-partial-accord', tag, 'kube-1', {}, 2, 'plan : ' + ', '.join(names[1:]),
+           plan | {'accepted_data_loss': names[:1]})
+    agreed = plan | {'accepted_data_loss': names}
+    second(root, 'data-all-accord', tag, 'kube-1', {}, 0, 'SEC65_RECEIPT:', agreed)
+    gone = {n: signed(control, agreed, n) for n in ('kube-2', 'kube-3')}
+    second(root, 'data-all-accord', 'teardown-control-plane', 'kube-1', gone, 0, 'SEC65_TEARDOWN_COMPLETE', agreed)
 
 
 if __name__ == '__main__':

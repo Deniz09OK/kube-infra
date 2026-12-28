@@ -33,6 +33,22 @@ WORKER_ENTRIES = {
     'pod-resources/kubelet.sock': 'socket', 'device-plugins': 'dir',
     'device-plugins/kubelet.sock': 'socket', 'device-plugins/kubelet_internal_checkpoint': 'file',
 }
+# Liste fermée. Ce qui est commun aux deux versions (checkpoints, plugins, journaux 0666) reste hors de ce tableau.
+# 1.30.14 : ce qui a réellement passé lors de la bascule. 1.37.4 : relevé sur kube-1 et kube-2 reconstruits.
+# entries : chemins propres à la version ; files : noms connus seulement par leur forme ;
+# volatile : répertoire dont le kubelet retire lui-même le socket en s'arrêtant.
+VERSIONS = {
+    '1.30.14': {'etcd': '3.5.', 'entries': {}, 'files': 'pki/' + CERT, 'volatile': ()},
+    '1.37.4': {
+        'etcd': '3.7.', 'files': 'pki/' + CERT + r'|image_manager/(?:pulling|pulled)/sha256-[0-9a-f]{64}',
+        'volatile': ('pods-api',),
+        'entries': {
+            'image_manager': 'dir', 'image_manager/pulling': 'dir', 'image_manager/pulled': 'dir',
+            'allocated_pods_state': 'file', 'actuated_pods_state': 'file', 'dra_manager_state': 'file',
+            'pods-api': 'dir', 'pods-api/pods-api.sock': 'socket',
+        },
+    },
+}
 # 'termlog' : termination-log créé en 0666 par kubelet, sous un répertoire root 0750.
 KINDS = {stat.S_IFDIR: 'dir', stat.S_IFREG: 'file', stat.S_IFLNK: 'link', stat.S_IFSOCK: 'socket'}
 KUBELET_STOPPED = {
@@ -45,6 +61,7 @@ WORKER_CONFIG = ('/usr/bin/kubectl', '--kubeconfig=' + K + 'kubelet.conf', 'conf
 # Après join, l'utilisateur du contexte s'appelle default-auth : seul le certificat porte l'identité du nœud.
 WORKER_CERT = ('/usr/bin/openssl', 'x509', '-in', L + '/pki/kubelet-client-current.pem', '-noout', '-subject',
                '-nameopt', 'RFC2253')
+NODE_VERSION = '-o=jsonpath={.status.nodeInfo.kubeletVersion}'
 
 
 def need(ok, message):
@@ -88,6 +105,8 @@ def mount_fence(text, expected):
 def approval(plan, node):
     roles = {'kube-1': 'control-plane', 'kube-2': 'worker', 'kube-3': 'worker'}
     need(node in ('kube-2', 'kube-3') and set(plan['nodes']) == set(roles), 'cible hors lab worker')
+    need(plan.get('cluster_version') in VERSIONS,
+         'version du cluster absente ou hors liste fermée : ' + ', '.join(VERSIONS))
     uuids = set()
     names = set()
     for name, role in roles.items():
@@ -109,6 +128,8 @@ def approval(plan, node):
 
 
 class Host:
+    profile = {}  # Set from the approved plan before any tree is read.
+
     def __init__(self, root=Path('/'), owner=0):
         self.root, self.owner = root, owner
 
@@ -179,7 +200,7 @@ class Host:
             for path in sorted(directory.iterdir()):
                 relative = str(path.relative_to(self.path(base)))
                 kind = allowed.get(relative)
-                if kind is None and base == L and re.fullmatch('pki/' + CERT, relative):
+                if kind is None and base == L and re.fullmatch(self.profile['files'], relative):
                     kind = 'file'
                 need(kind is not None, 'résidu non attribué : ' + base + '/' + relative)
                 ident = self.entry(base + '/' + relative, kind)
@@ -220,13 +241,26 @@ class Host:
              'libération kubelet/CRI/CNI non prouvée : sandbox ou conteneur encore présent')
         self.tree(TREES[0], {})
         pki = self.tree(TREES[1], {'ca.crt': 'file'})
-        kubelet = self.tree(L, WORKER_ENTRIES)
+        kubelet = self.tree(L, WORKER_ENTRIES | self.profile['entries'])
         confs = tuple(self.entry(path, 'file') for path in CONFIGS[4:])
         need(self.path('/proc/self/mountinfo').read_text() == text, 'dérive des montages pendant la lecture')
         return (mounts, pid, cri_id, pki, kubelet, confs), bool(pki[1] or kubelet[1] or any(confs))
 
 
-def attest(host, node, ca_digest, api, state):
+def binary(host, plan):
+    wanted = 'v' + plan['cluster_version']
+    need(host.run(('/usr/bin/kubeadm', 'version', '-o', 'short')).strip() == wanted, 'kubeadm attendu : ' + wanted)
+
+
+def observed(host, plan, node, kubeconfig):
+    """The kubelet version seen by the API must match the plan too."""
+    wanted = 'v' + plan['cluster_version']
+    found = host.run(('/usr/bin/kubectl', '--kubeconfig=' + K + kubeconfig, '--cache-dir=/dev/null',
+                      '--request-timeout=8s', 'get', 'node', node['kubelet_name'], NODE_VERSION), timeout=12)
+    need(found == wanted, 'version observée du nœud différente du plan : ' + wanted)
+
+
+def attest(host, plan, node, api, state):
     # Require normal joined-worker markers instead of adopting partial/unknown state.
     need(state[-1][0] is not None and state[-1][1] is None and
          {'config.yaml', 'kubeadm-flags.env'} <= {name for name, _ in state[-2][1]},
@@ -234,17 +268,18 @@ def attest(host, node, ca_digest, api, state):
     ca = K + 'pki/ca.crt'
     need(host.entry(ca, 'file') is not None, 'CA worker absente')
     with os.fdopen(os.open(host.path(ca), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as cert:
-        need(sha256(cert.read(65536)).hexdigest() == ca_digest and not cert.read(1),
+        need(sha256(cert.read(65536)).hexdigest() == plan['ca_file_sha256'] and not cert.read(1),
              'CA worker différente de celle du lab approuvé')
     need(host.run(WORKER_CONFIG) == f'https://{api}\n{L}/pki/kubelet-client-current.pem' and
          host.run(WORKER_CERT).strip() == f"subject=CN=system:node:{node['kubelet_name']},O=system:nodes",
          'kubeconfig worker non associé au nœud / API approuvés')
-    need(host.run(('/usr/bin/kubeadm', 'version', '-o', 'short')).strip() == 'v1.30.14', 'kubeadm attendu : v1.30.14')
+    binary(host, plan)
 
 
 def execute(host, action, name, plan, api):
     need(action in ('teardown-worker', 'verify-teardown-worker'), 'phase inconnue')
     node = approval(plan, name)
+    host.profile = VERSIONS[plan['cluster_version']]
 
     def window(seconds=0):
         now = time.time()
@@ -259,7 +294,7 @@ def execute(host, action, name, plan, api):
     need(pending is None, 'tentative précédente indéterminée : ne pas relancer')
     if not populated:
         return False
-    attest(host, node, plan['ca_file_sha256'], api, state)
+    attest(host, plan, node, api, state)
     need(host.snapshot(node) == (state, populated), 'dérive avant nettoyage')
     window(60)
     fd = os.open(host.path(PENDING), os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY, 0o600)

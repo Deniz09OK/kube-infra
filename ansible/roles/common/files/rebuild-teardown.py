@@ -14,10 +14,16 @@ import time
 STATE = '/var/lib/kube-sec65'
 KEY = STATE + '/attest.key'
 JOURNAL = STATE + '/teardown.log'
+ARCHIVE = STATE + '/archive'
+DATA_PROOF = 'kube-1-donnees'
 KUBE = '/etc/kubernetes'
 ETCD = '/var/lib/etcd'
 UNIT = 'kubelet.service'
 SYSTEMCTL = '/usr/bin/systemctl'
+# --cache-dir: no discovery cache left on the host.
+KUBECTL = ('/usr/bin/kubectl', '--kubeconfig=/etc/kubernetes/admin.conf', '--cache-dir=/dev/null',
+           '--request-timeout=8s')
+SEALED_KEY = 'sealedsecrets.bitnami.com/sealed-secrets-key='
 CRI = ('/usr/bin/crictl', '-D=false', '-r', 'unix:///run/containerd/containerd.sock',
        '-i', 'unix:///run/containerd/containerd.sock')
 STATIC = ('kube-scheduler', 'kube-controller-manager', 'kube-apiserver', 'etcd')
@@ -37,6 +43,7 @@ KUBE_PKI = ('ca', 'apiserver', 'apiserver-kubelet-client', 'front-proxy-ca', 'fr
 PUB_PREFIX = bytes.fromhex('302a300506032b6570032100')  # SubjectPublicKeyInfo Ed25519.
 # Codes relevés sur v1.30.14 après « crictl stop -t 10 » : le controller-manager (PID 1) sort en 2 sur
 # SIGTERM, l'API dépasse 10 s de drainage. etcd, seul à porter un état, doit s'arrêter proprement.
+# v1.37.4 : même traitement de SIGTERM dans les sources, codes pas encore observés sur les VM.
 EXITS = {'kube-scheduler': (0, 143), 'kube-controller-manager': (0, 2, 143),
          'kube-apiserver': (0, 137, 143), 'etcd': (0,)}
 BEGIN = 'BEGIN'
@@ -56,8 +63,8 @@ def digest(plan):
     return sha256(json.dumps(plan, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
-def material(plan, node):
-    return ('SEC65/v1\n' + digest(plan) + '\n' + node + '\nCOMPLETE\n').encode()
+def material(plan, node, state):
+    return ('SEC65/v1\n' + digest(plan) + '\n' + node + '\n' + state + '\n').encode()
 
 
 def key_bytes(encoded):
@@ -82,25 +89,25 @@ def openssl(args, descriptors):
                   stdin=sp.DEVNULL, env={'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'}, pass_fds=descriptors)
 
 
-def verify(plan, node, encoded):
+def verify(plan, node, encoded, state=COMPLETE):
     signature = base64.b64decode(encoded, validate=True)
     need(len(signature) == 64, 'signature invalide : ' + node)
-    with memfile(material(plan, node)) as (d, data), memfile(signature) as (s, sig), \
+    with memfile(material(plan, node, state)) as (d, data), memfile(signature) as (s, sig), \
             memfile(key_bytes(plan['nodes'][node]['receipt_key'])) as (k, pub):
         result = openssl(('-verify', '-pubin', '-keyform', 'DER', '-inkey', pub, '-rawin', '-in', data,
                           '-sigfile', sig), (d, s, k))
     need(result.returncode == 0, 'signature invalide : ' + node)
 
 
-def sign(host, plan, node):
+def sign(host, plan, node, state=COMPLETE):
     attrs = host.path(KEY).lstat()
     need(stat.S_ISREG(attrs.st_mode) and attrs.st_uid == host.owner and attrs.st_nlink == 1
          and stat.S_IMODE(attrs.st_mode) == 0o600, 'clé locale de preuve non admissible')
-    with memfile(material(plan, node)) as (d, data):
+    with memfile(material(plan, node, state)) as (d, data):
         result = openssl(('-sign', '-inkey', str(host.path(KEY)), '-rawin', '-in', data), (d,))
     need(result.returncode == 0 and len(result.stdout) == 64, 'signature locale impossible')
     encoded = base64.b64encode(result.stdout).decode()
-    verify(plan, node, encoded)
+    verify(plan, node, encoded, state)
     return encoded
 
 
@@ -120,6 +127,10 @@ class Journal:
                  and stat.S_IMODE(s.st_mode) == 0o600 and s.st_size < 4096,
                  'journal non admissible : réconcilier sans relance')
             return file.read(4096).decode('ascii')
+
+    def ended(self, text):
+        return (text is not None and text.startswith(self.header) and text.endswith('\n')
+                and text.splitlines()[-1] == COMPLETE)
 
     @contextmanager
     def arm(self):
@@ -189,7 +200,12 @@ def cp_files(host, worker, pod_paths):
     paths |= {f'pki/{name}.{ext}': 'file' for name in KUBE_PKI for ext in ('crt', 'key')}
     host.tree(worker['NETWORKS'], {})
     return {base: host.tree(base, allow) for base, allow in
-            ((KUBE, paths), ('/var/lib/kubelet', worker['WORKER_ENTRIES'] | pod_paths))}
+            ((KUBE, paths), ('/var/lib/kubelet', worker['WORKER_ENTRIES'] | host.profile['entries'] | pod_paths))}
+
+
+def stable(host, entries):
+    # A stopping 1.37 kubelet unlinks its pods API socket: only the ctime of that directory may move.
+    return [(path, ident[:3] if path in host.profile['volatile'] else ident) for path, ident in entries]
 
 
 def fsync_dir(fd):
@@ -308,6 +324,7 @@ def membership(host, node, ip, view, etcd):
          and type(h['cluster_id']) is int and h['cluster_id'] == sh['cluster_id'] > 0
          and type(m['ID']) is int and m['ID'] == h['member_id'] == sh['member_id'] == s['Status']['leader'] > 0,
          'membre etcd unique non attesté')
+    need(s['Status']['version'].startswith(host.profile['etcd']), 'version etcd observée hors profil du plan')
     return h['cluster_id'], m['ID']
 
 
@@ -353,6 +370,65 @@ def member_entries(host, cp, expected=None, check_mounts=None):
         return directory_ids
 
 
+def cluster_version(host, plan, ip, worker):
+    worker['binary'](host, plan)
+    worker['observed'](host, plan, plan['nodes']['kube-1'], 'admin.conf')
+    server = read_json(host, KUBECTL + ('--server=https://' + ip + ':6443', 'version', '-o', 'json'))['serverVersion']
+    need(server['gitVersion'] == 'v' + plan['cluster_version'], 'version observée de l’API différente du plan')
+
+
+def protected(host, plan, ip):
+    """Refuse persistent data and sealing keys unless the signed plan names them. Never print a value."""
+    def rows(*args):
+        # Default output only: the API server renders a table without the data of Secrets; -o json would return it.
+        table = host.run(KUBECTL + ('--server=https://' + ip + ':6443', 'get', *args, '--no-headers'), timeout=12)
+        return [line.split() for line in table.splitlines()]
+
+    found = {'pv/' + row[0] for row in rows('pv')} | {'pvc/' + '/'.join(row[:2]) for row in rows('pvc', '-A')}
+    found |= {'sealed-secrets-key/' + '/'.join(row[:2]) for row in rows('secrets', '-A', '--show-labels')
+              if row[1].startswith('sealed-secrets-key') or SEALED_KEY in row[-1]}
+    accepted = plan.get('accepted_data_loss', [])
+    need(type(accepted) is list, 'accord de perte invalide : liste de noms attendue')
+    missing = sorted(found - set(accepted))
+    need(not missing, 'données présentes sans accord dans le plan : ' + ', '.join(missing))
+
+
+def archive(host, plan, name, worker, journal):
+    """Keep the journal and key of a finished campaign under its run_id; `plan` is the plan of that campaign."""
+    # Its digest in the journal proves which plan ran: an older plan schema is not judged again.
+    need(re.fullmatch(worker['UUID'], plan['run_id']), 'identifiants de campagne non admissibles')
+    need(host.path('/sys/class/dmi/id/product_uuid').read_text().strip().lower() == plan['nodes'][name]['uuid'],
+         'VM différente de la campagne à archiver')
+    need(host.entry(STATE, 'dir') is not None and journal.ended(journal.read()),
+         'campagne absente, différente ou non terminée : ne rien archiver')
+    need(host.entry(KUBE + '/kubelet.conf', 'file') is not None and
+         host.unit(UNIT, 'ActiveState')['ActiveState'] == 'active', 'nœud non reconstruit : journal requis par prepare')
+    target = ARCHIVE + '/' + plan['run_id']
+    for path in (ARCHIVE, target):
+        need(host.entry(path, 'dir') is not None or not os.path.lexists(host.path(path)), 'archive non admissible')
+        host.path(path).mkdir(mode=0o700, exist_ok=True)
+
+    def sync():
+        for path in (target, ARCHIVE, STATE):
+            fd = os.open(host.path(path), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+    # Key first, journal last: an interrupted archive resumes and never looks like a host without campaign.
+    key, log = target + '/attest.key', target + '/teardown.log'
+    need(host.entry(log, 'file') is None, 'archive existante')
+    if host.entry(key, 'file') is None:
+        need(host.entry(KEY, 'file') is not None, 'clé de campagne absente')
+        os.rename(host.path(KEY), host.path(key))
+        sync()
+    need(host.entry(KEY, 'file') is None, 'clé déjà archivée et nouvelle clé présente')
+    os.rename(host.path(JOURNAL), host.path(log))
+    sync()
+    return 'SEC65_CAMPAIGN_ARCHIVED'
+
+
 def control(host, plan, ip, worker, cp, journal):
     node = plan['nodes']['kube-1']
     topology(host, node, worker)
@@ -362,7 +438,8 @@ def control(host, plan, ip, worker, cp, journal):
     config = cp_files(host, worker, pod_paths)
     disk = member_entries(host, cp)
     who = membership(host, node, ip, first, ids[-1][2])
-    need(host.run(('/usr/bin/kubeadm', 'version', '-o', 'short')).strip() == 'v1.30.14', 'kubeadm attendu : v1.30.14')
+    cluster_version(host, plan, ip, worker)
+    protected(host, plan, ip)
     need(host.observe(node, ip, plan['ca_file_sha256']) == first and sandbox(host, node, first) == (ids, pod_paths) and
          membership(host, node, ip, first, ids[-1][2]) == who, 'dérive avant arrêt kube-1')
     before_deadline(plan, 300)
@@ -400,7 +477,8 @@ def control(host, plan, ip, worker, cp, journal):
              not any(addr.endswith((':094B', ':094C', ':192B')) for addr, _ in listeners(host)), 'etcd ou API encore actif')
         files = cp_files(host, worker, pod_paths)
         need(files[KUBE] == config[KUBE] and files['/var/lib/kubelet'][0] == config['/var/lib/kubelet'][0] and
-             all(entry in config['/var/lib/kubelet'][1] for entry in files['/var/lib/kubelet'][1]),
+             all(entry in stable(host, config['/var/lib/kubelet'][1])
+                 for entry in stable(host, files['/var/lib/kubelet'][1])),
              'dérive des fichiers kubeadm avant démontage')
         need(member_entries(host, cp) == disk, 'racine etcd remplacée depuis l’attestation')
         before_deadline(plan, 75)
@@ -437,8 +515,13 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     need(name in names and type(receipts) is dict, 'cible ou preuves hors lab')
     is_cp = name == 'kube-1'
     kind = 'control-plane' if is_cp else 'worker'
-    need(action in ('teardown-' + kind, 'verify-teardown-' + kind, 'prepare'), 'phase hors cible')
+    need(action in ('teardown-' + kind, 'verify-teardown-' + kind, 'prepare', 'archive-campaign',
+                    *(('verify-data-control-plane',) if is_cp else ())), 'phase hors cible')
+    journal = Journal(host.path(JOURNAL), host.owner, plan, name)
+    if action == 'archive-campaign':
+        return archive(host, plan, name, worker, journal)
     worker['approval'](plan, 'kube-2')
+    host.profile = worker['VERSIONS'][plan['cluster_version']]
     need(ip == plan['nodes']['kube-1']['private_ip'], 'IP d’API différente du plan')
     need(re.fullmatch(worker['UUID'], plan['run_id']) and
          len({n['boot'] for n in plan['nodes'].values()}) == 3 and
@@ -449,16 +532,29 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     topology(host, node, worker)
     attrs = host.path(STATE).lstat()
     need(host.entry(STATE, 'dir') is not None and stat.S_IMODE(attrs.st_mode) == 0o700, 'répertoire de transaction non admissible')
-    journal = Journal(host.path(JOURNAL), host.owner, plan, name)
+    need(not os.path.lexists(host.path(ARCHIVE + '/' + plan['run_id'])),
+         'campagne déjà archivée : nouveau run_id et nouvelle clé exigés')
     current = journal.read()
-    ended = current is not None and current.startswith(journal.header) and current.endswith('\n') and current.splitlines()[-1] == COMPLETE
+    ended = journal.ended(current)
     need(current is None or ended, 'journal existant : réconcilier sans relance')
     need(not os.path.lexists(host.path(cp['PENDING'])) and not os.path.lexists(host.path(worker['PENDING'])),
          'ancienne tentative à réconcilier sans relance')
-    required = names if action == 'prepare' else names[:names.index(name)]
+    required = (names if action == 'prepare' else () if action == 'verify-data-control-plane'
+                else names[:names.index(name)])
     for previous in required:
         need(previous in receipts, 'preuve manquante : ' + previous)
         verify(plan, previous, receipts[previous])
+    if action == 'teardown-worker' and plan['cluster_version'] != '1.30.14':
+        # Only kube-1 can list the data: prove its absence, or the accord, before the first worker goes.
+        need(DATA_PROOF in receipts, 'preuve manquante : ' + DATA_PROOF)
+        verify(plan, 'kube-1', receipts[DATA_PROOF], 'DATA')
+    if action == 'verify-data-control-plane':
+        need(current is None, 'démontage terminé : inventaire impossible')
+        unit(host, active=True)
+        host.observe(node, ip, plan['ca_file_sha256'])
+        cluster_version(host, plan, ip, worker)
+        protected(host, plan, ip)
+        return 'SEC65_RECEIPT:' + sign(host, plan, name, 'DATA')
     if action == 'prepare':
         need(ended, 'préparation interdite sans journal terminé')
         host.runtime()
@@ -492,7 +588,8 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
         state, populated = host.snapshot(node, stopped=not active)
         need(populated, 'worker non prêt : aucun état joint à qualifier')
         api = ip + ':6443'
-        worker['attest'](host, node, plan['ca_file_sha256'], api, state)
+        worker['attest'](host, plan, node, api, state)
+        worker['observed'](host, plan, node, 'kubelet.conf')
         before_deadline(plan, 100)
         with journal.arm() as log:
             if active:

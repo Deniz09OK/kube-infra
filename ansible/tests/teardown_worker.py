@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import stat
 import subprocess as sp
 import tempfile
 import time
@@ -35,9 +36,10 @@ def load(source):
     return ns
 
 
-def plan(path):
+def plan(path, version='1.30.14'):
     dev = path.stat().st_dev
     return {'authorization': 'SEC-65:lab-disposable-no-backup',
+            'cluster_version': version,
             'maintenance': 'native-release-and-protected-host-paths-reviewed',
             'ca_file_sha256': sha256(b'sentinel').hexdigest(),
             'not_before': int(time.time()) - 10, 'not_after': int(time.time()) + 600,
@@ -50,6 +52,18 @@ def plan(path):
 def write(path, contents=''):
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(contents)
+
+
+def modern_kubelet(root):
+    """What a 1.37.4 kubelet adds to a 1.30.14 one, spelled out apart from the implementation."""
+    base = root / 'var/lib/kubelet'
+    for name in ('image_manager/pulling', 'image_manager/pulled', 'pods-api'):
+        (base / name).mkdir(parents=True, mode=0o700)
+    for name in ('allocated_pods_state', 'actuated_pods_state', 'dra_manager_state',
+                 'image_manager/pulled/sha256-' + 'ab' * 32):
+        write(base / name, 'state')
+    # A socket node is enough here: nothing connects to it, and bind() would exceed sun_path.
+    os.mknod(base / 'pods-api/pods-api.sock', 0o600 | stat.S_IFSOCK)
 
 
 class Fixture:
@@ -87,6 +101,7 @@ class Fixture:
         self.server.listen(16)
         self.calls = []
         self.fault = ''
+        self.binary = 'v1.30.14'
         self.nread = 0
 
     def close(self):
@@ -122,7 +137,7 @@ class Fixture:
             owner = 'autre' if self.fault == 'cert' else f'old-node-{self.node[-1]}'
             out = f'subject=CN=system:node:{owner},O=system:nodes\n'
         elif args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
-            out = 'v1.30.14\n' if self.fault != 'version' else 'v1.37.4\n'
+            out = self.binary + '\n' if self.fault != 'version' else 'v1.37.4\n'
         elif args == CLEAN:
             assert (self.base / PENDING).is_file()
             if self.fault == 'timeout':
@@ -161,6 +176,38 @@ class Cases(unittest.TestCase):
             self.assertEqual(f.calls.count(CLEAN), 1)
             for path in ('mnt/efs/owned', 'etc/cni/net.d/keep', 'var/lib/containerd/keep', 'etc/amazon/ssm/keep'):
                 self.assertEqual((f.base / path).read_text(), 'sentinel')
+
+    def test_closed_version_list_and_kubelet_profile(self):
+        for version in ('1.30.14', '1.37.4'):
+            f = self.make()
+            f.plan['cluster_version'], f.binary = version, 'v' + version
+            modern_kubelet(f.base)
+            with self.subTest(version=version):
+                if version == '1.37.4':
+                    self.assertTrue(f.execute())
+                    continue
+                # The 1.30.14 profile does not adopt files of a newer kubelet.
+                with self.assertRaisesRegex(ValueError, 'résidu non attribué'):
+                    f.execute()
+                self.assertNotIn(CLEAN, f.calls)
+        for name in ('image_manager/pulled/unknown', 'image_manager/pulled/sha256-' + 'ab' * 32 + '.tmp',
+                     'dra_health_state', 'unknown'):  # dra_health_state: only written once a DRA driver registers.
+            f = self.make()
+            f.plan['cluster_version'], f.binary = '1.37.4', 'v1.37.4'
+            modern_kubelet(f.base)
+            write(f.base / 'var/lib/kubelet' / name, 'x')
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, 'résidu non attribué'):
+                f.execute()
+        for version in ('1.36.0', 'v1.37.4', '', None):
+            f = self.make()
+            with self.subTest(version=version), self.assertRaisesRegex(ValueError, 'hors liste fermée'):
+                f.execute(approved={**f.plan, 'cluster_version': version})
+            self.assertEqual(f.calls, [])
+        f = self.make()
+        with self.assertRaisesRegex(ValueError, 'kubeadm attendu : v1.37.4'):
+            f.plan['cluster_version'] = '1.37.4'
+            f.execute()
+        self.assertNotIn(CLEAN, f.calls)
 
     def test_mount_protected_unknown_and_same_device_alias(self):
         for target in ('/var/lib/kubelet/pods/mount', '/etc/kubernetes/pki', '/var/lib/etcd'):
