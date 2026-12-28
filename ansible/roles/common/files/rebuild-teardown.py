@@ -321,7 +321,7 @@ def member_entries(host, cp, expected=None, check_mounts=None):
             need(set(os.listdir(f'/proc/self/fd/{fds[path]}')) == names, 'arborescence etcd non attribuée')
         entries = []
         for path, pattern in (('member/snap', r'(?:db|[0-9a-f]{16}-[0-9a-f]{16}\.snap|[0-9a-f]{16}\.snap\.db)'),
-                              ('member/wal', r'(?:[0-9a-f]{16}-[0-9a-f]{16}\.wal|0\.tmp)')):
+                              ('member/wal', r'(?:[0-9a-f]{16}-[0-9a-f]{16}\.wal|[01]\.tmp)')):
             names = sorted(os.listdir(f'/proc/self/fd/{fds[path]}'))
             need(('db' in names if path.endswith('/snap') else any(x.endswith('.wal') for x in names)),
                  'état etcd incomplet')

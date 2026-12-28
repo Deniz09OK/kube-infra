@@ -41,7 +41,10 @@ KUBELET_STOPPED = {
                      'PropagatesStopTo'), ''),
 }
 WORKER_CONFIG = ('/usr/bin/kubectl', '--kubeconfig=' + K + 'kubelet.conf', 'config', 'view', '--minify',
-                 r'-o=jsonpath={.clusters[0].cluster.server}{"\n"}{.contexts[0].context.user}')
+                 r'-o=jsonpath={.clusters[0].cluster.server}{"\n"}{.users[0].user.client-certificate}')
+# Après join, l'utilisateur du contexte s'appelle default-auth : seul le certificat porte l'identité du nœud.
+WORKER_CERT = ('/usr/bin/openssl', 'x509', '-in', L + '/pki/kubelet-client-current.pem', '-noout', '-subject',
+               '-nameopt', 'RFC2253')
 
 
 def need(ok, message):
@@ -119,7 +122,11 @@ class Host:
     def unit(self, name, *properties):
         pairs = self.run(('/usr/bin/systemctl', 'show', '--all', '-p', ','.join(properties), name)).splitlines()
         values = dict(pair.split('=', 1) for pair in pairs)
-        need(set(values) == set(properties) and len(values) == len(pairs), 'réponse systemd incomplète')
+        # systemd 252 (AL2023) omet les listes de commandes vides, même avec --all.
+        for name in {'ExecStop', 'ExecStopPost'} & set(properties):
+            values.setdefault(name, '')
+        need(set(values) == set(properties) and len(dict(pair.split('=', 1) for pair in pairs)) == len(pairs),
+             'réponse systemd incomplète')
         return values
 
     def runtime(self):
@@ -229,7 +236,8 @@ def attest(host, node, ca_digest, api, state):
     with os.fdopen(os.open(host.path(ca), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as cert:
         need(sha256(cert.read(65536)).hexdigest() == ca_digest and not cert.read(1),
              'CA worker différente de celle du lab approuvé')
-    need(host.run(WORKER_CONFIG) == f"https://{api}\nsystem:node:{node['kubelet_name']}",
+    need(host.run(WORKER_CONFIG) == f'https://{api}\n{L}/pki/kubelet-client-current.pem' and
+         host.run(WORKER_CERT).strip() == f"subject=CN=system:node:{node['kubelet_name']},O=system:nodes",
          'kubeconfig worker non associé au nœud / API approuvés')
     need(host.run(('/usr/bin/kubeadm', 'version', '-o', 'short')).strip() == 'v1.30.14', 'kubeadm attendu : v1.30.14')
 

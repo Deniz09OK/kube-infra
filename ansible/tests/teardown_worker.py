@@ -22,7 +22,10 @@ PROPS = ('LoadState,ActiveState,SubState,MainPID,ControlPID,ExecStop,ExecStopPos
 CRI = ('/usr/bin/crictl', '-D=false', '-r', 'unix:///run/containerd/containerd.sock',
        '-i', 'unix:///run/containerd/containerd.sock')
 CONFIG = ('/usr/bin/kubectl', '--kubeconfig=/etc/kubernetes/kubelet.conf', 'config', 'view', '--minify',
-          r'-o=jsonpath={.clusters[0].cluster.server}{"\n"}{.contexts[0].context.user}')
+          r'-o=jsonpath={.clusters[0].cluster.server}{"\n"}{.users[0].user.client-certificate}')
+CERT = ('/usr/bin/openssl', 'x509', '-in', '/var/lib/kubelet/pki/kubelet-client-current.pem', '-noout',
+        '-subject', '-nameopt', 'RFC2253')
+PEM = '/var/lib/kubelet/pki/kubelet-client-current.pem'
 PENDING = 'run/kube-sec65-worker-teardown.pending'
 
 
@@ -101,7 +104,9 @@ class Fixture:
             values = ['loaded', 'active' if self.fault == 'active' else 'inactive', 'dead', '0', '0'] + [''] * 7
             if self.fault == 'hook':
                 values[6] = 'some command'
-            out = ''.join(f'{key}={value}\n' for key, value in reversed(list(zip(PROPS.split(','), values))))
+            # Comme systemd 252 : ExecStop et ExecStopPost vides ne sont pas imprimés.
+            out = ''.join(f'{key}={value}\n' for key, value in reversed(list(zip(PROPS.split(','), values)))
+                          if (value or not key.startswith('Exec')) and not (self.fault == 'props' and key == 'RequiredBy'))
         elif args == ('/usr/bin/systemctl', 'show', '--all', '-p', 'ActiveState,MainPID', 'containerd.service'):
             out = f'ActiveState=active\nMainPID={os.getpid() + int(self.fault == "peer")}\n'
         elif args == CRI + ('pods', '-q'):
@@ -112,7 +117,10 @@ class Fixture:
             if self.fault == 'drift' and self.nread == 3:
                 write(self.base / 'var/lib/kubelet/config.yaml', 'drift while armed')
         elif args == CONFIG:
-            out = f'https://{API}\nsystem:node:old-node-{self.node[-1]}' if self.fault != 'config' else 'wrong\nnode'
+            out = f'https://{API}\n{PEM}' if self.fault != 'config' else f'https://autre:6443\n{PEM}'
+        elif args == CERT:
+            owner = 'autre' if self.fault == 'cert' else f'old-node-{self.node[-1]}'
+            out = f'subject=CN=system:node:{owner},O=system:nodes\n'
         elif args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
             out = 'v1.30.14\n' if self.fault != 'version' else 'v1.37.4\n'
         elif args == CLEAN:
@@ -170,8 +178,8 @@ class Cases(unittest.TestCase):
         self.assertEqual(f.calls, [])
 
     def test_identity_markers_service_and_CRI_refusals(self):
-        for fault, match in {'active': 'kubelet non arrêté', 'hook': 'hook systemd', 'pods': 'sandbox',
-                             'containers': 'conteneur', 'config': 'kubeconfig worker', 'version': 'v1.30.14'}.items():
+        for fault, match in {'active': 'kubelet non arrêté', 'hook': 'hook systemd', 'props': 'réponse systemd incomplète', 'pods': 'sandbox',
+                             'containers': 'conteneur', 'config': 'kubeconfig worker', 'cert': 'kubeconfig worker', 'version': 'v1.30.14'}.items():
             f = self.make()
             f.fault = fault
             with self.subTest(fault=fault), self.assertRaisesRegex(ValueError, match):

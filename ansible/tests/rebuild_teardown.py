@@ -113,7 +113,9 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
             if args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
                 return 'v1.30.14\n'
             if args == worker['WORKER_CONFIG'] and not cp_action:
-                return f'https://{ip}:6443\nsystem:node:{plan["nodes"][node]["kubelet_name"]}'
+                return f'https://{ip}:6443\n{WORKER["PEM"]}'
+            if args == worker['WORKER_CERT'] and not cp_action:
+                return f'subject=CN=system:node:{plan["nodes"][node]["kubelet_name"]},O=system:nodes\n'
             if args == worker['CLEANUP']:
                 assert timeout == 60
                 self.alter(args)
@@ -288,6 +290,7 @@ def exercise():
             root = temp / case
             CP['make'](root, case)
             CP['write'](root / 'var/lib/etcd/member/wal/0000000000000000-0000000000000000.wal', 'wal')
+            CP['write'](root / 'var/lib/etcd/member/wal/1.tmp', '')  # Tampon alterné par etcd (0.tmp ou 1.tmp).
             CP['write'](root / 'proc/412/environ', 'PATH=/usr/bin\0')
             cli = root / 'proc/412/cmdline'
             cli.write_text(cli.read_text() + '--client-cert-auth=true\0--cert-file=/etc/kubernetes/pki/etcd/server.crt\0'
