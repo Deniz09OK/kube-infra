@@ -4,6 +4,7 @@
   scripts/cluster.py controle        lecture seule : état des trois VM et ce que ferait une reconstruction
   scripts/cluster.py reconstruire    démonte si un cluster existe, puis reconstruit jusqu'à la recette
   scripts/cluster.py recette         contrôle le cluster en service
+  scripts/cluster.py ping            lance « ansible <nœud> -m ping » sur chacune des trois VM
   scripts/cluster.py kubeconfig      dépose sur le poste un accès admin nominatif de 24 h
 
 Ce fichier enchaîne les étapes. Le travail est fait sur les VM par ansible/playbooks/site.yml et
@@ -612,6 +613,13 @@ def recette(c, _):
     c.recette()
 
 
+def ping(c, _):
+    """« ansible <nœud> -m ping » lancé sur chaque VM. Ansible rend 0 même sans hôte trouvé : seul « pong » compte."""
+    for nom in sorted(ORDRE):
+        extraire(rf'^{nom} \| SUCCESS => \{{.*?"ping": "pong"', c.etape(nom, ['ping_ansible'], 120), f'{nom}, ping Ansible', re.M | re.S)
+    print('ANSIBLE : 3 pong sur 3, chacun lancé sur sa propre VM.')
+
+
 def kubeconfig(c, args):
     cible = Path(args.fichier or f'~/.kube/{c.cfg.cluster}.conf').expanduser().resolve()
     if RACINE in cible.parents:
@@ -644,7 +652,8 @@ def main():
     parseur = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commandes = parseur.add_subparsers(required=True, metavar='commande')
     for fonction, aide in ((controle, 'lecture seule'), (reconstruire, 'démonte si besoin, puis reconstruit'),
-                           (recette, 'contrôle le cluster en service'), (kubeconfig, 'accès admin nominatif de 24 h')):
+                           (recette, 'contrôle le cluster en service'), (ping, 'lance « ansible -m ping » sur chaque VM'),
+                           (kubeconfig, 'accès admin nominatif de 24 h')):
         p = commandes.add_parser(fonction.__name__, help=aide)
         p.set_defaults(fonction=fonction)
         if fonction in (controle, reconstruire):

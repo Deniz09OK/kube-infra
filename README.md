@@ -36,6 +36,7 @@ Le profil AWS, la région, les instances et les IP sont dans [hosts.ini](./ansib
 scripts/cluster.py controle        # lecture seule : état des VM et ce que ferait la reconstruction
 scripts/cluster.py reconstruire    # demande de taper le nom du cluster, puis fait tout
 scripts/cluster.py recette         # vérifie un cluster en service
+scripts/cluster.py ping            # « ansible -m ping » sur chacune des trois VM, sans rien changer
 scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kube/kube-securepods.conf
 ```
 
@@ -47,6 +48,20 @@ scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kub
 - S'il existe un PV, un PVC ou une clé Sealed Secrets, la commande refuse : suivre le parcours [avec données](./docs/SEC-65-avec-donnees.md).
 - **Ce refus ne voit pas les données hors PV** : `emptyDir` est effacé, `hostPath` et les montages NFS ou EFS directs restent en place sans être sauvegardés. La commande liste ces volumes, hors `kube-system`, avant la confirmation. Elle ne voit pas ce qu'une application écrit ailleurs.
 - `controle` teste aussi, sans rien modifier, si `--remise-a-nu` serait refusée par rpm. Dans ce cas, reconstruire sans cette option.
+
+### Vérifier la connexion et Ansible
+
+`scripts/cluster.py ping` ouvre une session SSM sur chaque VM, y lance `ansible <nœud> -m ping` et exige trois `pong`. Ce n'est pas un ping depuis le poste : Ansible tourne localement sur chaque VM, car nos droits AWS refusent `SendCommand` et le port-forwarding, dont Ansible aurait besoin pour se connecter à distance.
+
+Pour reproduire la connexion depuis un autre poste, sans clé SSH :
+
+1. Installer les [prérequis](#prérequis) et cloner ce dépôt.
+2. Créer le profil AWS avec son propre compte : `aws configure sso --profile kubequest2`, région `eu-central-1`. Puis `aws sso login --profile kubequest2`.
+3. Tester l'accès à une VM (identifiants dans [hosts.ini](./ansible/inventory/hosts.ini)), puis quitter avec `exit` :
+   `aws ssm start-session --profile kubequest2 --region eu-central-1 --target i-0a7fdfcf2f4f55a8f`
+4. Lancer `scripts/cluster.py ping`. Résultat attendu : `ANSIBLE : 3 pong sur 3`.
+
+`Ansible absent` signifie que `reconstruire` n'a jamais tourné sur cette VM : c'est cette commande qui l'installe.
 
 ### Stockage EFS
 

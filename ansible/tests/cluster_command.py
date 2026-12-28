@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 ICI = Path(__file__).resolve().parent
 RACINE = ICI.parents[1]
 NOEUDS = ('kube-1', 'kube-2', 'kube-3')
-OUTILS = ('aws', 'session-manager-plugin', 'sudo', 'systemctl', 'crictl', 'kubectl', 'curl', 'bash', 'python3.13', 'ansible-playbook',
+OUTILS = ('aws', 'session-manager-plugin', 'sudo', 'systemctl', 'crictl', 'kubectl', 'curl', 'bash', 'python3.13', 'ansible', 'ansible-playbook',
           'hostname', 'ss', 'ctr', 'findmnt', 'pgrep', 'pip', 'kubeadm', 'sleep', 'date', 'rpm')
 JETON, SECRET, SESSION = 'abcdef.0123456789abcdef', 'motdepasse-tres-secret', 'session-argocd-secrete'
 OUI = ('--confirmer', 'kube-securepods')
@@ -165,8 +165,9 @@ class Labo:
 
 def succes(labo):
     x = labo(campagne=True)
+    x.lancer('ping', rc=1, contient=['Ansible absent de kube-1'])
     x.lancer('controle', contient=['démontera ce cluster'])
-    x.intact()
+    x.exiger([a[3] for a in x.appels()] == ['ping_ansible', 'sonde', 'sonde', 'sonde'], 'action inattendue')
     x.lancer('reconstruire', *OUI, contient=['RECETTE RÉUSSIE', 'À DÉMONTER, sans retour possible : kube-1, kube-2, kube-3'])
     x.attendu(['archive-campaign'] * 3, DEMONTAGE, PREPARATION, CONSTRUCTION, RECETTE)
     x.exiger(x.vm.lire()['jetons'] == [], 'jeton non révoqué')
@@ -176,6 +177,11 @@ def succes(labo):
         x.exiger(not restes, f'fichiers temporaires restants : {restes}')
     x.lancer('recette', contient=['RECETTE RÉUSSIE'])
     x.attendu(RECETTE, reconstruire=False)
+    x.lancer('ping', contient=['kube-1  ping_ansible', 'kube-2  ping_ansible', 'kube-3  ping_ansible', '3 pong sur 3'])
+    x.exiger(not any(x.restes(n) for n in NOEUDS), 'ping laisse des fichiers temporaires')
+    x.regler(ping='aucun')
+    x.lancer('ping', rc=1, contient=['kube-1, ping Ansible : réponse incomplète'])
+    x.appels()
     x.lancer('kubeconfig', contient=['0600', 'https://63.188.247.207:6443'])
     f = x.d / '.kube/kube-securepods.conf'
     x.exiger(f.stat().st_mode & 0o777 == 0o600 and 'server: https://63.188.247.207:6443' in f.read_text() and SECRET in f.read_text(),

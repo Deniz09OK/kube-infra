@@ -217,6 +217,19 @@ export ANSIBLE_LOCAL_TEMP ANSIBLE_REMOTE_TEMP=$ANSIBLE_LOCAL_TEMP/remote; mkdir 
 FIN
 }
 
+# Ansible tourne sur la VM et se teste lui-même : ce n'est pas un ping depuis le poste. Lit l'inventaire déposé, sans exiger
+# le SHA local, pour que tout membre de l'équipe puisse le lancer.
+ping_ansible() {
+  sudo -u ec2-user -H bash -s -- "$D" "$NOEUD" <<'FIN'
+set -euo pipefail; umask 077; D=$1 NOEUD=$2
+[ -x "$D/venv-actif/bin/ansible" ] || { echo "Ansible absent de $NOEUD : « reconstruire » l'installe."; exit 1; }
+cd "$D/src"; export ANSIBLE_CONFIG=$PWD/ansible/ansible.cfg ANSIBLE_NOCOLOR=1 PYTHONWARNINGS=ignore
+ANSIBLE_LOCAL_TEMP=$(mktemp -d /dev/shm/kube-sec65-ansible.XXXXXX); trap 'rm -rf "$ANSIBLE_LOCAL_TEMP"' EXIT
+export ANSIBLE_LOCAL_TEMP ANSIBLE_REMOTE_TEMP=$ANSIBLE_LOCAL_TEMP/remote; mkdir -m 0700 "$ANSIBLE_REMOTE_TEMP"
+"$D/venv-actif/bin/ansible" "$NOEUD" -m ping 2>&1
+FIN
+}
+
 # Clé de signature de la campagne (créée une fois, reste sur la VM) et identité publique de l'hôte.
 cles() {
   local pub boot uuid racine ca heure

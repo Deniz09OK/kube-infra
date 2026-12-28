@@ -295,7 +295,7 @@ def curl():
 def venv():
     assert ARGS[:2] == ['-m', 'venv'], ARGS
     (Path(ARGS[2]) / 'bin').mkdir(parents=True)
-    for outil in ('pip', 'ansible-playbook'):
+    for outil in ('pip', 'ansible', 'ansible-playbook'):
         (Path(ARGS[2]) / 'bin' / outil).symlink_to('/mnt/bin/' + outil)
 
 
@@ -482,6 +482,10 @@ def divers():
         pass  # Les attentes de cluster-noeud.sh ne servent à rien ici.
     elif NOM == 'pip':
         assert '--require-hashes' in ARGS
+    elif NOM == 'ansible':  # Réponses relevées avec ansible-core 2.22.1. Sans hôte trouvé, il rend 0 lui aussi.
+        assert ARGS == [N, '-m', 'ping'] and Path(os.environ['ANSIBLE_CONFIG']).is_file(), ARGS
+        print({'pong': N + ' | SUCCESS => {\n    "changed": false,\n    "ping": "pong"\n}',
+               'aucun': '[WARNING]: No hosts matched, nothing to do'}[lire().get('ping', 'pong')])
     elif NOM == 'kubeadm':
         if ARGS[:2] == ['kubeconfig', 'user']:
             assert '--validity-period' in ARGS
