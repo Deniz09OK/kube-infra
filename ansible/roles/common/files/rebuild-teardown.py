@@ -2,6 +2,7 @@
 
 import base64
 from contextlib import ExitStack, contextmanager
+import fcntl
 from hashlib import sha256
 import json
 import os
@@ -77,6 +78,20 @@ def digest(plan):
     return sha256(json.dumps(plan, sort_keys=True, separators=(',', ':'), ensure_ascii=True).encode()).hexdigest()
 
 
+def lineage(plan):
+    """This plan, then each plan it renews. A renewal changes the window and the boots, nothing else."""
+    def fixed(p):
+        nodes = {name: {k: v for k, v in node.items() if k != 'boot'} for name, node in p['nodes'].items()}
+        return {k: v for k, v in p.items() if k not in ('renews', 'not_before', 'not_after')} | {'nodes': nodes}
+
+    plans = [plan]
+    while 'renews' in plans[-1]:
+        plans.append(plans[-1]['renews'])
+        need(fixed(plans[-1]) == fixed(plan) and plans[-1]['not_before'] < plans[-2]['not_before'],
+             'plan renouvelé différent de la campagne commencée')
+    return plans
+
+
 def material(plan, node, state):
     return ('SEC65/v1\n' + digest(plan) + '\n' + node + '\n' + state + '\n').encode()
 
@@ -128,7 +143,9 @@ def sign(host, plan, node, state=COMPLETE):
 class Journal:
     def __init__(self, path, owner, plan, name):
         self.path, self.owner = path, owner
-        self.header = f'{BEGIN} {digest(plan)} {name}\n'
+        # A renewed plan still recognizes what its campaign wrote; a new journal carries the current plan.
+        self.headers = tuple(f'{BEGIN} {digest(p)} {name}\n' for p in lineage(plan))
+        self.header = self.headers[0]
 
     def read(self):
         try:
@@ -143,18 +160,27 @@ class Journal:
             return file.read(4096).decode('ascii')
 
     def ended(self, text):
-        return (text is not None and text.startswith(self.header) and text.endswith('\n')
+        return (text is not None and text.startswith(self.headers) and text.endswith('\n')
                 and text.splitlines()[-1] == COMPLETE)
 
     @contextmanager
-    def arm(self):
-        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    def arm(self, interrupted=None):
+        """`interrupted`: text of this very journal, left open; it is continued, never replaced."""
+        mode = os.O_CREAT | os.O_EXCL if interrupted is None else os.O_APPEND
+        fd = os.open(self.path, os.O_WRONLY | os.O_NOFOLLOW | mode, 0o600)
         with os.fdopen(fd, 'w', encoding='ascii') as file:
             def write(event):
                 file.write(event + '\n')
                 file.flush()
                 os.fsync(file.fileno())
-            write(self.header.rstrip('\n'))
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)  # Held by the first run as long as it lives.
+            except BlockingIOError:
+                raise ValueError('exécution précédente encore en cours : attendre sa fin') from None
+            if interrupted is None:
+                write(self.header.rstrip('\n'))
+            else:
+                write(('' if interrupted.endswith('\n') else '\n') + 'RESUME')
             parent = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
                 os.fsync(parent)
@@ -178,6 +204,11 @@ def unit(host, active=False, masked=False):
          'unité kubelet, propagation ou hooks non qualifiés')
     if masked:
         need(os.readlink(host.path('/etc/systemd/system/kubelet.service')) == '/dev/null', 'masque kubelet persistant absent')
+
+
+def looping(values):
+    # `prepare` enables kubelet; after a reboot and without configuration it exits and systemd retries for ever.
+    return (values['LoadState'], values['ActiveState'], values['MainPID']) == ('loaded', 'activating', '0')
 
 
 def mask(host):
@@ -208,6 +239,24 @@ def clean(host, worker, runtime=True):
     for path in (KUBE + '/manifests', KUBE + '/pki', '/var/lib/kubelet', ETCD):
         host.tree(path, {})
     host.expect_absent('/var/lib/cni/networks', 'dir')
+
+
+def settled(host, worker, wiping):
+    """No cluster on this host, as observed now: a journal alone never proves it. Returns the kubelet state.
+
+    `wiping`: the wipe of this host has begun, so its units, containerd or crictl may be gone."""
+    values = host.unit(UNIT, 'LoadState', 'ActiveState', 'MainPID')
+    cri = (not wiping or values['LoadState'] == 'loaded' or
+           host.unit('containerd.service', 'ActiveState')['ActiveState'] == 'active' and os.path.lexists(host.path(CRI[0])))
+    clean(host, worker, runtime=cri)
+    if not cri:  # No runtime left to ask: every running container or sandbox has a shim process.
+        for process in host.path('/proc').iterdir():
+            try:
+                need(not process.name.isdecimal() or (process / 'comm').read_text().strip() != 'containerd-shim',
+                     'conteneur encore présent sans runtime')
+            except FileNotFoundError:
+                continue  # Process exited during enumeration.
+    return values
 
 
 def cp_files(host, worker, pod_paths):
@@ -448,30 +497,43 @@ def archive(host, plan, name, worker, journal):
     return 'SEC65_CAMPAIGN_ARCHIVED'
 
 
-def wipe(host, plan, node, worker, journal):
-    """Back to a host without our packages, after a proven teardown. rpm -e never removes more than its arguments."""
+def wipe(host, plan, node, worker, journal, interrupted):
+    """Back to a host without our packages, after a proven teardown. rpm -e never removes more than its arguments.
+
+    `interrupted`: journal of a wipe that did not finish. Same closed lists, on whatever is left of them."""
     def installed():
         return [p for p in host.run((RPM, '-qa', '--qf', '%{NAME}\\n'), timeout=60).splitlines() if p in WIPE_PACKAGES]
 
-    unit(host, masked=True)
-    clean(host, worker)
+    if interrupted is None:
+        unit(host, masked=True)
+        clean(host, worker)
+    else:
+        need(interrupted.startswith(journal.headers), 'journal de remise à nu d’une autre campagne')
+        values = settled(host, worker, wiping=True)
+        need(values['ActiveState'] == 'inactive' and values['MainPID'] == '0', 'kubelet actif pendant la remise à nu')
     present = {path: host.entry(path, kind) for kind, paths in (('dir', WIPE_TREES), ('file', WIPE_FILES))
                for path in paths}
     packages = installed()
-    need('containerd' in packages and 'kubelet' in packages, 'paquets attendus absents : état inconnu')
+    need(interrupted is not None or ('containerd' in packages and 'kubelet' in packages),
+         'paquets attendus absents : état inconnu')
     try:
-        host.run((RPM, '-e', '--test', *packages), timeout=60)
+        if packages:
+            host.run((RPM, '-e', '--test', *packages), timeout=60)
     except sp.CalledProcessError as error:
         others = sorted(set(re.findall(r'is needed by \(installed\) (\S+)', error.stderr or '')))
         raise ValueError('paquet hors liste à retirer aussi : ' + (', '.join(others) or 'rpm --test en échec')) from None
     before_deadline(plan, 300)
-    with journal.arm() as log:
+    with journal.arm(interrupted) as log:
         log('STOP_CONTAINERD')
-        host.run((SYSTEMCTL, 'disable', '--now', 'containerd.service'), timeout=60)
+        if interrupted is not None:
+            host.run((SYSTEMCTL, 'daemon-reload'), timeout=30)
+        if interrupted is None or host.unit('containerd.service', 'LoadState')['LoadState'] != 'not-found':
+            host.run((SYSTEMCTL, 'disable', '--now', 'containerd.service'), timeout=60)
         need(host.unit('containerd.service', 'ActiveState')['ActiveState'] == 'inactive', 'containerd encore actif')
         topology(host, node, worker)
         log('REMOVE_PACKAGES')
-        host.run((RPM, '-e', *packages), timeout=120)
+        if packages:
+            host.run((RPM, '-e', *packages), timeout=120)
         need(not installed(), 'paquet encore installé')
         log('REMOVE_FILES')
         for path in WIPE_TREES:
@@ -604,7 +666,9 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     need(current is None or ended, 'journal existant : réconcilier sans relance')
     wipe_journal = Journal(host.path(WIPED), host.owner, plan, name)
     wiped = wipe_journal.read()
-    need(wiped is None or (ended and wipe_journal.ended(wiped)), 'remise à nu inachevée : réconcilier sans relance')
+    # An unfinished wipe can only be proven stopped, or continued: never prepared over.
+    need(wiped is None or (ended and (wipe_journal.ended(wiped) or action.startswith(('wipe-', 'verify-teardown-')))),
+         'remise à nu inachevée : la terminer par wipe-node')
     need(not os.path.lexists(host.path(cp['PENDING'])) and not os.path.lexists(host.path(worker['PENDING'])),
          'ancienne tentative à réconcilier sans relance')
     required = (names if action in ('prepare', 'wipe-node') else () if action == 'verify-data-control-plane'
@@ -625,18 +689,19 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
         return 'SEC65_RECEIPT:' + sign(host, plan, name, 'DATA')
     if action == 'wipe-node':
         need(ended, 'remise à nu interdite sans démontage terminé')
-        need(wiped is None, 'remise à nu déjà terminée')
-        return wipe(host, plan, node, worker, wipe_journal)
+        need(not wipe_journal.ended(wiped), 'remise à nu déjà terminée')
+        return wipe(host, plan, node, worker, wipe_journal, wiped)
     if action == 'prepare':
         need(ended, 'préparation interdite sans journal terminé')
         # Wiped host: no crictl nor kubelet until this very phase installs them.
-        if wiped is not None and host.unit(UNIT, 'LoadState')['LoadState'] == 'not-found':
-            clean(host, worker, runtime=False)
-            topology(host, node, worker)
-            return 'SEC65_PREPARE_ALLOWED'
-        clean(host, worker)
+        values = settled(host, worker, wiped is not None)
         topology(host, node, worker)
-        values = host.unit(UNIT, 'LoadState', 'ActiveState', 'MainPID')
+        if wiped is not None and values['LoadState'] == 'not-found':
+            return 'SEC65_PREPARE_ALLOWED'
+        if 'renews' in plan and looping(values):
+            host.run((SYSTEMCTL, 'stop', UNIT), timeout=20)
+            unit(host)
+            return 'SEC65_PREPARE_KUBELET_STOPPED'
         need(values['ActiveState'] == 'inactive' and values['MainPID'] == '0' and values['LoadState'] in ('masked', 'loaded'),
              'kubelet inattendu avant préparation')
         if values['LoadState'] == 'masked':
@@ -648,11 +713,20 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
         return 'SEC65_PREPARE_ALLOWED'
     if action.startswith('verify-'):
         need(ended, 'worker non prêt ou démontage non terminé')
-        unit(host, masked=True)
-        clean(host, worker)
+        values = settled(host, worker, wiped is not None)
+        if wiped is not None and values['LoadState'] in ('masked', 'not-found'):
+            need(values['ActiveState'] == 'inactive' and values['MainPID'] == '0', 'kubelet actif après démontage')
+        elif 'renews' in plan and values['LoadState'] == 'loaded':
+            # Already unmasked by `prepare` in an earlier window, and still without any cluster.
+            if not looping(values):
+                unit(host)
+        else:
+            unit(host, masked=True)
         topology(host, node, worker)
         return 'SEC65_RECEIPT:' + sign(host, plan, name)
     need(not ended, 'démontage terminé : utiliser la vérification')
+    # kube-3 and kube-1 already need the receipts of the nodes before them, signed again under the renewed plan.
+    need('renews' not in plan or required, 'plan renouvelé sans aucun nœud démonté : nouvelle campagne exigée')
     sign(host, plan, name)  # Prove the local signing key matches the reviewed plan before arming.
     if is_cp:
         control(host, plan, ip, worker, cp, journal)

@@ -30,7 +30,7 @@
   register: sec65_result
   when: (ansible_run_tags[0] != 'prepare') or sec65_transaction.stat.exists
   changed_when: sec65_result.stdout | default('') in ['SEC65_TEARDOWN_COMPLETE', 'SEC65_PREPARE_UNMASKED', 'SEC65_CAMPAIGN_ARCHIVED',
-                                                               'SEC65_NODE_WIPED']
+                                                               'SEC65_NODE_WIPED', 'SEC65_PREPARE_KUBELET_STOPPED']
   failed_when: false
 
 - name: Exiger un résultat exact ou stopper sans relance
@@ -46,7 +46,8 @@
         (ansible_run_tags[0].startswith('teardown-') and result == 'SEC65_TEARDOWN_COMPLETE') or
         (ansible_run_tags[0] == 'archive-campaign' and result == 'SEC65_CAMPAIGN_ARCHIVED') or
         (ansible_run_tags[0] == 'wipe-node' and result == 'SEC65_NODE_WIPED') or
-        (ansible_run_tags[0] == 'prepare' and result in ['SEC65_PREPARE_ALLOWED', 'SEC65_PREPARE_UNMASKED'])
+        (ansible_run_tags[0] == 'prepare' and result in ['SEC65_PREPARE_ALLOWED', 'SEC65_PREPARE_UNMASKED',
+                                                                 'SEC65_PREPARE_KUBELET_STOPPED'])
     success_msg: "{{ result }}"
     fail_msg: >-
       SEC-65 rc={{ sec65_result.rc | default(-1) }} :
