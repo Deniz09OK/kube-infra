@@ -248,7 +248,7 @@ class Cluster:
 
     def phase(self, nom, tag, plan=None, **variables):
         """Une phase de site.yml. Rend le nombre de tâches « changed »."""
-        plan = plan or self.plan
+        plan = None if tag == 'efs' else plan or self.plan  # EFS ne dépend d'aucune campagne.
         if plan:
             variables |= {'PLAN': b64({'sec65_old_lab': plan}), 'RECUS': b64({'sec65_worker_receipts': self.recus}),
                           'RUN_ID': plan['run_id']}
@@ -375,11 +375,12 @@ class Cluster:
         self.etape('kube-1', ['recette_cluster'], 1200, VERSION=self.cfg.version, ADRESSES=adresses)
         for nom in sorted(ORDRE):
             self.etape(nom, ['recette_hote'], DOMAINE=self.cfg.domaine)
+            self.sans_changement(nom, 'efs')  # La phase exige le bon système de fichiers, TLS et la ligne fstab.
         self.etape('kube-1', ['recette_reseau'], 900)
         self.sans_changement('kube-1', 'control-plane')
         for nom in WORKERS:
             self.sans_changement(nom, 'worker')
-        print('RECETTE RÉUSSIE : 3 nœuds Ready, Argo CD à jour, réseau vérifié, second passage sans changement.')
+        print('RECETTE RÉUSSIE : 3 nœuds Ready, Argo CD à jour, réseau vérifié, EFS monté en TLS, second passage sans changement.')
 
 
 class Etat:
@@ -583,6 +584,8 @@ def reconstruire(c, args):
         c.etape(nom, ['deposer'], 900, MANIFESTE=manifeste)
     for nom in (n for n in sorted(ORDRE) if mode == 'reprise' or etats[n].tous('RESTE')):
         c.etape(nom, ['nettoyer_transfert'])
+    for nom in ORDRE:  # Avant tout démontage : un refus d'EFS laisse le cluster en service. Rejoué à chaque reprise.
+        c.phase(nom, 'efs')
     if mode == 'complet':
         for nom in (n for n in sorted(ORDRE) if etats[n].journal == 'termine'):
             c.recus = etats[nom].recus

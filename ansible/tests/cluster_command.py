@@ -25,7 +25,7 @@ DEMONTAGE = ['verify-data-control-plane', 'preflight-teardown-control-plane', 't
              'teardown-worker', 'verify-teardown-worker', 'teardown-control-plane', 'verify-teardown-control-plane']
 PREPARATION = ['enable-forwarding', 'prepare', 'prepare'] * 3
 CONSTRUCTION = ['control-plane', 'join-token', 'worker', 'join-token', 'worker']
-RECETTE = ['control-plane', 'worker', 'worker']
+RECETTE = ['efs', 'efs', 'efs', 'control-plane', 'worker', 'worker']
 PREUVES = ['verify-teardown-worker', 'verify-teardown-worker', 'verify-teardown-control-plane']
 
 
@@ -157,8 +157,9 @@ class Labo:
         lus = self.appels()
         self.exiger(all(a[2:] == ['etape', 'sonde'] for a in lus), f'action inattendue : {lus}')
 
-    def attendu(self, *listes):
-        voulu, lu = sum(listes, []), self.phases()
+    def attendu(self, *listes, reconstruire=True):
+        """Phases jouées depuis le dernier relevé. « reconstruire » commence toujours par EFS sur les trois nœuds."""
+        voulu, lu = sum(listes, ['efs'] * 3 if reconstruire else []), self.phases()
         self.exiger(lu == voulu, f'phases {lu}\nattendu {voulu}')
 
 
@@ -174,7 +175,7 @@ def succes(labo):
         restes = x.restes(n)
         x.exiger(not restes, f'fichiers temporaires restants : {restes}')
     x.lancer('recette', contient=['RECETTE RÉUSSIE'])
-    x.attendu(RECETTE)
+    x.attendu(RECETTE, reconstruire=False)
     x.lancer('kubeconfig', contient=['0600', 'https://63.188.247.207:6443'])
     f = x.d / '.kube/kube-securepods.conf'
     x.exiger(f.stat().st_mode & 0o777 == 0o600 and 'server: https://63.188.247.207:6443' in f.read_text() and SECRET in f.read_text(),
@@ -429,6 +430,23 @@ def remise_a_nu_coupee(labo):
     x.attendu(PREUVES, ['wipe-node'], PREPARATION, CONSTRUCTION, RECETTE)
 
 
+def efs(labo):
+    """EFS passe avant tout démontage : un refus ou une coupure laisse le cluster en service, sans campagne ouverte."""
+    x = labo()
+    for sorte, rc, message in (('avant', 1, 'kube-3, phase efs : rc=2'), ('coupure', 70, 'RÉSULTAT INCONNU')):
+        x.regler(faute=['kube-3', 'efs', sorte])
+        x.lancer('reconstruire', *OUI, rc=rc, contient=[message])
+        lus = x.appels()
+        x.exiger([a[3] for a in lus if a[2] == 'phase'] == ['efs'] and not any(a[2] == 'mutation' for a in lus), f'action inattendue : {lus}')
+        x.exiger(not x.traces(), 'campagne ouverte')
+        x.lancer('controle', contient=['démontera ce cluster'])
+        x.intact()
+    x.lancer('reconstruire', *OUI, contient=['RECETTE RÉUSSIE'])
+    x.attendu(DEMONTAGE, PREPARATION, CONSTRUCTION, RECETTE)
+    x.noeud('kube-2', efs=False)
+    x.lancer('recette', rc=1, contient=['kube-2, efs : 4 changement(s) au second passage'])
+
+
 def heure():
     import contextlib
     import io
@@ -448,7 +466,7 @@ def main():
         sys.exit('Lancer ce test sans être root.')
     heure()
     choix = [s for s in (succes, remise_a_nu, vierge, refus, reprise_demontage, coupure_demontage, reprises_construction, fenetre,
-                         fenetre_joindre, fenetre_partielle, remise_a_nu_coupee)
+                         fenetre_joindre, fenetre_partielle, remise_a_nu_coupee, efs)
              if not sys.argv[1:] or s.__name__ in sys.argv[1:]]
     with TemporaryDirectory(prefix='cluster-') as nom, ThreadPoolExecutor(4) as pool:
         base = Path(nom)

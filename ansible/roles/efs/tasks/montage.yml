@@ -1,0 +1,37 @@
+---
+# Lecture seule. Un montage TLS a pour source 127.0.0.1:/, qui ne dit pas quel système de fichiers est derrière.
+# mount.efs l'écrit dans /run/efs/<fs-id>.<point de montage>.<port>, avec la commande du tunnel.
+- name: Lire le montage actif
+  ansible.builtin.command:
+    argv: [findmnt, --json, --mountpoint, "{{ efs_mount_point }}", --output, "SOURCE,FSTYPE,OPTIONS"]
+  register: efs_findmnt
+  changed_when: false
+  failed_when: efs_findmnt.rc not in [0, 1] or efs_findmnt.stderr | length > 0
+
+- name: Retenir l'état du montage
+  ansible.builtin.set_fact:
+    efs_mounted: "{{ efs_findmnt.rc == 0 }}"
+    efs_mounts: "{{ (efs_findmnt.stdout | from_json).filesystems if efs_findmnt.rc == 0 else [] }}"
+
+- name: Lire l'état du tunnel de ce montage
+  vars:
+    efs_port: "{{ efs_mounts[0].options | regex_search('(?:^|,)port=(\\d+)', '\\1') | default(['absent'], true) | first }}"
+  ansible.builtin.slurp:
+    src: "/run/efs/{{ efs_file_system_id }}.{{ efs_mount_point | regex_replace('^/', '') | replace('/', '.') }}.{{ efs_port }}"
+  when: efs_mounted
+  register: efs_tunnel
+  failed_when: false
+
+- name: Refuser un montage d'une autre source ou sans TLS
+  vars:
+    tunnel: "{{ (efs_tunnel.content | default('e30=') | b64decode | from_json).cmd | default([]) }}"
+  ansible.builtin.assert:
+    that:
+      - efs_mounts | length == 1
+      - efs_mounts[0].source == '127.0.0.1:/'
+      - efs_mounts[0].fstype == 'nfs4'
+      - tunnel | select('match', '^(--tls|(.*/)?stunnel5?)$') | length > 0
+    fail_msg: >-
+      {{ efs_mount_point }} n'est pas {{ efs_file_system_id }} monté en TLS par amazon-efs-utils.
+      Source actuelle : {{ efs_mounts | map(attribute='source') | join(', ') }}. Rien n'est démonté, à examiner à la main.
+  when: efs_mounted

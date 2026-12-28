@@ -42,11 +42,20 @@ scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kub
 - Commencer par `controle`. Prévoir au moins 90 min avant 21h00 (Paris), heure d'arrêt automatique des VM : la commande prévient en dessous.
 - Durée : environ 10 min d'après les étapes mesurées le 28/12/2026 (démontage 1 min 13, reconstruction 4 min 30, Argo CD 3 min 29). La commande complète ajoute des contrôles et n'a pas encore été chronométrée sur les VM.
 - `reconstruire --remise-a-nu` retire aussi les paquets, les images et la configuration entre le démontage et la reconstruction, pour repartir [presque d'une VM vierge](./docs/SEC-65-cutover.md#remise-à-nu).
-- `recette` ne détruit rien, mais crée puis supprime le namespace `sec65-test`. Elle rejoue `control-plane` et `worker`, et échoue si une tâche change quelque chose.
+- `recette` ne détruit rien, mais crée puis supprime le namespace `sec65-test`. Elle rejoue `efs`, `control-plane` et `worker`, et échoue si une tâche change quelque chose.
 - Sans terminal interactif, `--confirmer kube-securepods` remplace la question.
 - S'il existe un PV, un PVC ou une clé Sealed Secrets, la commande refuse : suivre le parcours [avec données](./docs/SEC-65-avec-donnees.md).
 - **Ce refus ne voit pas les données hors PV** : `emptyDir` est effacé, `hostPath` et les montages NFS ou EFS directs restent en place sans être sauvegardés. La commande liste ces volumes, hors `kube-system`, avant la confirmation. Elle ne voit pas ce qu'une application écrit ailleurs.
 - `controle` teste aussi, sans rien modifier, si `--remise-a-nu` serait refusée par rpm. Dans ce cas, reconstruire sans cette option.
+
+### Stockage EFS
+
+Le rôle Ansible [efs](./ansible/roles/efs/tasks/main.yml) monte le système de fichiers partagé sur `/mnt/efs`, en TLS, sur les trois VM. Il installe `amazon-efs-utils` s'il manque et écrit la ligne `/etc/fstab` qui remonte EFS à chaque démarrage. L'identifiant et le point de montage sont dans [group_vars](./ansible/inventory/group_vars/k8s_cluster.yml).
+
+- `reconstruire` lance cette phase sur chaque nœud avant tout démontage : si elle échoue, le cluster en service n'est pas touché.
+- Sur une VM déjà montée, elle ne change rien. Elle ne démonte jamais et ne touche ni aux fichiers ni à leurs droits.
+- Elle refuse, sans rien modifier, un montage d'une autre source ou sans TLS, une autre ligne `/etc/fstab` pour `/mnt/efs`, ou un dossier non monté qui contient des fichiers. Corriger la cause à la main, puis relancer.
+- Si le montage échoue, le paquet, le dossier et la ligne `/etc/fstab` restent en place. Relancer la même commande reprend au montage.
 
 ### Si la commande s'arrête
 

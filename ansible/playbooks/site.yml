@@ -7,7 +7,8 @@
   vars:
     sec65_transition_phases: [teardown-worker, verify-teardown-worker, preflight-teardown-control-plane,
                               teardown-control-plane, verify-teardown-control-plane,
-                              verify-data-control-plane, archive-campaign, wipe-node]
+                              verify-data-control-plane, archive-campaign, wipe-node,
+                              efs]  # Avec ou sans cluster sur l'hôte : ses traces ne sont pas lues.
   pre_tasks:
     - name: Exiger une phase explicite et un seul nœud local
       ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
@@ -75,6 +76,12 @@
       tags: always
 
   tasks:
+    - name: Monter EFS, ou vérifier son montage sans rien changer
+      become: true
+      ansible.builtin.import_role:
+        name: efs
+      tags: [never, efs]
+
     - name: Vérifier que la préparation est autorisée
       ansible.builtin.import_tasks: ../roles/common/tasks/prepare-state.yml
       tags: [prepare, enable-forwarding]

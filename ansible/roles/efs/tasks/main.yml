@@ -1,0 +1,96 @@
+---
+# Aucune tâche ne démonte, ne remonte, n'efface ni ne change de droits. Tout écart est refusé avant la première écriture.
+- name: Lire fstab
+  ansible.builtin.slurp:
+    src: /etc/fstab
+  register: efs_fstab
+
+- name: Refuser une autre ligne fstab pour ce point de montage
+  vars:
+    motif: "^\\s*[^#\\s]\\S*\\s+{{ efs_mount_point | regex_escape }}/?(\\s|$)"
+    lignes: "{{ (efs_fstab.content | b64decode).splitlines() | select('search', motif) | list }}"
+  ansible.builtin.assert:
+    that: lignes in [[], [efs_fstab_line]]
+    fail_msg: "fstab a une autre ligne pour {{ efs_mount_point }} : {{ lignes }}. Attendu : {{ efs_fstab_line }}. Rien n'a été changé."
+
+- name: Contrôler le montage actuel
+  ansible.builtin.import_tasks: montage.yml
+
+- name: Contrôler le dossier qui recevra le montage
+  when: not efs_mounted
+  block:
+    - name: Lire le type du point de montage
+      ansible.builtin.stat:
+        path: "{{ efs_mount_point }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: efs_dir
+
+    - name: Chercher un contenu que le montage cacherait
+      ansible.builtin.find:
+        paths: "{{ efs_mount_point }}"
+        file_type: any
+        hidden: true
+      when: efs_dir.stat.isdir | default(false)
+      register: efs_content
+
+    - name: Refuser un dossier non vide ou un autre type de fichier
+      ansible.builtin.assert:
+        that:
+          - not efs_dir.stat.exists or efs_dir.stat.isdir
+          - efs_content.matched | default(0) == 0
+        fail_msg: >-
+          {{ efs_mount_point }} n'est pas monté et n'est pas un dossier vide : le montage cacherait ce contenu.
+          L'examiner à la main. Rien n'a été changé.
+
+- name: Chercher le paquet amazon-efs-utils
+  ansible.builtin.command:
+    argv: [rpm, -q, amazon-efs-utils]
+  register: efs_rpm
+  changed_when: false
+  failed_when: efs_rpm.rc not in [0, 1]
+
+- name: Installer amazon-efs-utils s'il manque, sans jamais le mettre à jour
+  ansible.builtin.dnf:
+    name: amazon-efs-utils
+    state: present
+    install_weak_deps: false
+  when: efs_rpm.rc == 1
+
+- name: Créer le point de montage s'il n'existe pas
+  ansible.builtin.file:
+    path: "{{ efs_mount_point }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+  when: not efs_mounted and not efs_dir.stat.exists
+
+- name: Inscrire EFS dans fstab pour les prochains démarrages
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    line: "{{ efs_fstab_line }}"
+  register: efs_fstab_change
+
+# Crée l'unité mnt-efs.mount depuis fstab. Ne démarre et ne redémarre aucun service.
+- name: Faire relire fstab à systemd
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: efs_fstab_change is changed
+
+- name: Monter EFS avec la ligne fstab
+  ansible.builtin.command:
+    argv: [mount, "{{ efs_mount_point }}"]
+  when: not efs_mounted
+  changed_when: true
+
+- name: Contrôler le montage obtenu
+  ansible.builtin.import_tasks: montage.yml
+
+- name: Exiger EFS monté
+  ansible.builtin.assert:
+    that: efs_mounted
+    fail_msg: "mount a répondu sans erreur, mais {{ efs_mount_point }} n'est pas monté."
+    success_msg: "{{ efs_file_system_id }} monté sur {{ efs_mount_point }} par un tunnel TLS et inscrit dans fstab."

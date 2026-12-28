@@ -70,7 +70,7 @@ def installer(noeud, etat):
     for i in range(6 if noeud == 'kube-1' else 3):
         (pods / str(i)).mkdir(exist_ok=True)
     etat['noeuds'][noeud] = {'kubelet': 'active', 'unite': 'loaded', 'containerd': 'active', 'pods': 6 if noeud == 'kube-1' else 3,
-                             'restes': 1, 'pret': True, 'paquets': True}
+                             'restes': 1, 'pret': True, 'paquets': True, 'efs': etat['noeuds'].get(noeud, {}).get('efs', True)}
 
 
 def vider(noeud, etat):
@@ -362,6 +362,11 @@ def ansible():
         exiger(all(recu == signature(*(('kube-1', 'donnees') if de == 'kube-1-donnees' else (de, 'demonte')))
                    for de, recu in recus.items()), 'signature invalide')
     avant = {'kube-2': [], 'kube-3': ['kube-2'], 'kube-1': ['kube-2', 'kube-3']}[N]
+    if tag == 'efs':  # La vraie phase est jouée par efs_role.py.
+        exiger(not extra, 'EFS ne dépend d\'aucune campagne')
+        premier = not n.get('efs')
+        n['efs'] = True
+        fin(4 if premier else 0)
     if tag == 'enable-forwarding':
         exiger(not marqueurs, 'cluster présent')
         premier = not n.get('routage')

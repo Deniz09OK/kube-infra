@@ -1,0 +1,2 @@
+---
+efs_fstab_line: "{{ efs_file_system_id }}:/ {{ efs_mount_point }} efs _netdev,tls 0 0"

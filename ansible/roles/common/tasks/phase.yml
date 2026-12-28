@@ -7,7 +7,7 @@
       - not ansible_check_mode
       - ansible_skip_tags | length == 0
       - ansible_run_tags | length == 1
-      - ansible_run_tags[0] in ['prepare', 'control-plane', 'join-token', 'worker', 'teardown-worker', 'verify-teardown-worker', 'preflight-teardown-control-plane', 'teardown-control-plane', 'verify-teardown-control-plane', 'verify-data-control-plane', 'archive-campaign', 'wipe-node', 'enable-forwarding']
+      - ansible_run_tags[0] in ['prepare', 'control-plane', 'join-token', 'worker', 'teardown-worker', 'verify-teardown-worker', 'preflight-teardown-control-plane', 'teardown-control-plane', 'verify-teardown-control-plane', 'verify-data-control-plane', 'archive-campaign', 'wipe-node', 'enable-forwarding', 'efs']
       - ansible_run_tags[0] not in ['control-plane', 'join-token', 'preflight-teardown-control-plane', 'teardown-control-plane', 'verify-teardown-control-plane', 'verify-data-control-plane'] or inventory_hostname in groups.control_plane
       - ansible_run_tags[0] not in ['worker', 'teardown-worker', 'verify-teardown-worker'] or inventory_hostname in groups.workers
     fail_msg: Utiliser une session locale ec2-user et --limit NOM --tags PHASE, sans --check ni --skip-tags.
