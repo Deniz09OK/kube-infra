@@ -115,7 +115,7 @@ findmnt -o TARGET,SOURCE,FSTYPE; ls -l /run/kube-sec65*
 
 Une commande en erreur n'est pas un constat vide.
 
-- **A. Tout est effacé** : aucun fichier dans ces arborescences (dossiers vides admis), aucun pod ni conteneur, kubelet inactif. Masquer kubelet s'il ne l'est pas (`sudo systemctl mask kubelet.service`), retirer `/run/kube-sec65-worker-teardown.pending` s'il existe, puis clore le journal. Ne rien y effacer, écrire le nom en ASCII :
+- **A. Tout est effacé** : aucun fichier dans ces arborescences, aucun pod ni conteneur, kubelet inactif. Les dossiers vides sont admis, sauf `/var/lib/cni/networks`, `/var/lib/etcd/member` et `/etc/kubernetes/pki/etcd` : même vides, ils provoquent un refus. Les retirer avec `sudo rmdir`, qui échoue si le dossier n'est pas vide. Masquer kubelet s'il ne l'est pas (`sudo systemctl mask kubelet.service`), retirer `/run/kube-sec65-worker-teardown.pending` s'il existe, puis clore le journal. Ne rien y effacer, écrire le nom en ASCII :
 
   ```bash
   sudo cp -p /var/lib/kube-sec65/teardown.log /var/lib/kube-sec65/teardown.log.avant-reconciliation
@@ -130,7 +130,7 @@ Une commande en erreur n'est pas un constat vide.
   ```
 
   Continuer avec `controle --reprendre`. S'il répond qu'aucune reconstruction n'a commencé, lancer `reconstruire` sans `--reprendre`.
-- **C. Effacement incomplet**, ou doute : pas de commande toute faite. Le responsable choisit entre remplacer la VM et finir à la main, uniquement sur les fichiers listés par `find` et sans montage dessous. Sur un worker, la commande de la phase est `kubeadm reset phase cleanup-node --cert-dir=/etc/kubernetes/pki --cri-socket=unix:///run/containerd/containerd.sock --cleanup-tmp-dir=false`. Sur `kube-1`, après `IRREVERSIBLE_ETCD_DELETE`, l'ancien cluster est perdu. Une fois tout effacé, revenir au cas A.
+- **C. Effacement incomplet**, ou doute : pas de commande toute faite. Le responsable choisit entre remplacer la VM et finir à la main, uniquement sur les fichiers listés par `find` et sans montage dessous. Avant tout `kubeadm reset`, vérifier qu'aucun montage ne reste sous `/var/lib/kubelet` : `findmnt -rno TARGET` ne doit afficher aucun chemin commençant par `/var/lib/kubelet`. Sur un worker, la commande de la phase est `kubeadm reset phase cleanup-node --cert-dir=/etc/kubernetes/pki --cri-socket=unix:///run/containerd/containerd.sock --cleanup-tmp-dir=false`. Sur `kube-1`, après `IRREVERSIBLE_ETCD_DELETE`, l'ancien cluster est perdu. Une fois tout effacé, revenir au cas A.
 
 Un journal vide ou sans ligne `BEGIN` se traite de la même façon, y compris `wipe.log`.
 
