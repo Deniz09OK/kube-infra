@@ -26,7 +26,9 @@ Ouvrir une session **interactive SSM Session Manager autorisée** par nœud, pui
 ```bash
 export ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg"
 export ANSIBLE_LOCAL_TEMP="$(mktemp -d /dev/shm/kube-sec65-ansible.XXXXXX)"
+# À créer ici : sinon un module exécuté en root le crée en root:0700 et join-token échoue (UNREACHABLE).
 export ANSIBLE_REMOTE_TEMP="$ANSIBLE_LOCAL_TEMP/remote"
+mkdir -m 0700 "$ANSIBLE_REMOTE_TEMP"
 ansible-playbook ansible/playbooks/site.yml --limit NOM_DU_NOEUD --tags prepare
 ```
 
