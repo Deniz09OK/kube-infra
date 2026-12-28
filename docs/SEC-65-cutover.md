@@ -2,14 +2,37 @@
 
 Parcours valable pour un cluster en **v1.30.14** (premier passage) ou en **v1.37.4** créé par ce `site.yml` (répétition). Une donnée à garder : [parcours avec données](SEC-65-avec-donnees.md).
 
-**Ce document n'est pas une autorisation d'intervenir.** Le patch et ses tests isolés ne qualifient ni le lab ni sa disponibilité. Base du patch : `c642056bd1795fd3619626a5e9d4c0d3a718c830`. Examiner le SHA/digest effectivement livré. Garder les mêmes VM, IP, disques, OS et accès SSM. Aucune sauvegarde, aucun snapshot, aucun export etcd/PKI, aucune suppression de PV/PVC, aucune action sur un volume, aucun changement IAM/SG ou de réseau hôte. Si des données de l'ancien Kubernetes ou des clés du contrôleur Sealed Secrets doivent être conservées et ne sont pas déjà provisionnables par une source autorisée, **ce parcours ne s'applique pas**. Ne pas découvrir cela après l'arrêt.
+**Ce document n'est pas une autorisation d'intervenir.** Le patch et ses tests isolés ne qualifient ni le lab ni sa disponibilité. Base du démontage rejouable : `acf8cb1c4571eef8f9d126e30b7f7f40eda7bcf0`, SHA de la bascule réelle. Examiner le SHA/digest effectivement livré. Garder les mêmes VM, IP, disques, OS et accès SSM. Aucune sauvegarde, aucun snapshot, aucun export etcd/PKI, aucune suppression de PV/PVC, aucune action sur un volume, aucun changement IAM/SG ou de réseau hôte. Si des données de l'ancien Kubernetes ou des clés du contrôleur Sealed Secrets doivent être conservées et ne sont pas déjà provisionnables par une source autorisée, **ce parcours ne s'applique pas**. Ne pas découvrir cela après l'arrêt.
 
 ## 1. Fenêtre, rôles et premier contrôle réel
 
 - Le responsable du lab accepte la perte de l'ancien cluster et ouvre une fenêtre UTC d'au plus une heure pour le démontage, les preuves et `prepare` sur les trois hôtes. Le pilote de coupure exécute **une seule action à la fois**. Un second opérateur recoupe la cible, la preuve du poste précédent et la frontière etcd. Le propriétaire applicatif valide l'arrêt des producteurs, le caractère jetable de Kubernetes et l'innocuité des évictions avant tout changement. Ne jamais arrondir la fenêtre ni changer l'horloge pour passer un refus.
 - Rattacher chaque IP privée à l'instance/session attendue. Recouper UUID DMI, boot, rôle, ancien nom/UID Node et IP interne dans l'ancienne API, support hôte de `/` (type et partition approuvés, pas uniquement le nom Linux) ; vérifier SSM dans les trois sessions locales. Qualifier les PV/PVC/access points/répertoires EFS, les EBS, les montages et alias dans les namespaces concernés et les consommateurs externes ; geler les écritures et empêcher la recréation de workloads. Maintenir le gel et le verrou d'exploitation jusqu'à la recette. Le playbook ne peut exclure un opérateur root concurrent ni un producteur externe.
-- **Premier prérequis : la libération native de `kube-2`** (obtenue lors de la bascule depuis la v1.30.14, pas encore répétée en v1.37.4). Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Ne pas utiliser `--force`, `--delete-emptydir-data`, `umount` forcé, purge CNI/CRI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
+- **Premier prérequis : la libération native de `kube-2`** (obtenue lors de la bascule depuis la v1.30.14, pas encore répétée en v1.37.4). Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Commandes : [libération native](#libération-native-dun-nœud). Ne pas utiliser `--force`, `umount` forcé, purge CNI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
 - Avant d'engager les workers, qualifier aussi la possibilité d'atteindre sur `kube-1` le profil attendu pour la version du plan ([tableau](#profils-de-version)) : quatre pods statiques kubeadm en réseau hôte, un conteneur actif par sandbox, etcd TLS local et empilé, data-dir `/var/lib/etcd` sur la partition racine autorisée, pas de répertoire WAL déplacé ni de membre externe. Aucune tolérance automatique pour des restes CRI, un profil d'unité systemd non attendu, des fichiers supplémentaires ou des liens/montages protégés. Consigner ce qui doit rester inchangé en fin de fenêtre.
+
+### Libération native d'un nœud
+
+**Parcours sans données seulement.** Avec des données à conserver, `--delete-emptydir-data` et tout retrait `crictl` restent interdits tant que les sauvegardes ne sont pas vérifiées ([parcours avec données](SEC-65-avec-donnees.md#1-sauvegardes-avant-de-commencer)). Méthode utilisée lors de la bascule réelle, Argo CD gelé et Deployments applicatifs mis à 0 :
+
+1. Depuis `kube-1`, pour le seul nœud visé :
+
+   ```bash
+   kubectl cordon "$ancien_nom"
+   kubectl drain "$ancien_nom" --ignore-daemonsets --delete-emptydir-data --timeout=180s
+   ```
+
+2. Exclure ce nœud des DaemonSets `calico-node` et `kube-proxy` (affinité `kubernetes.io/hostname` `NotIn`, stratégie `OnDelete` pour ne pas toucher les autres nœuds). Attendre qu'aucun pod ne lui soit affecté.
+3. Dans la session du nœud visé, exiger qu'aucun conteneur ne tourne et qu'aucun sandbox ne soit `Ready`, puis retirer **seulement** les restes arrêtés :
+
+   ```bash
+   sudo crictl ps -aq --state exited | xargs -r -n1 sudo crictl rm
+   sudo crictl pods -q --state notready | xargs -r -n1 sudo crictl rmp
+   ```
+
+   Jamais `rm -f`, `rmp -f`, `rm -a` ni `rmp -a`. Terminé quand `crictl pods -q`, `crictl ps -aq` et `/var/lib/kubelet/pods` sont vides.
+
+Sur `kube-1`, en dernier : même méthode, sans `drain` ; mettre `coredns` et `calico-kube-controllers` à 0. Il doit rester exactement les quatre pods statiques et leur conteneur actif.
 
 ## 2. Cible, plan et preuves
 
@@ -55,6 +78,18 @@ ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags verify-data-co
 
 Enregistrer le reçu sous le nom `kube-1-donnees`. Seuls des noms sont affichés, jamais une valeur. Pour les deux versions, `teardown-control-plane` refait ce contrôle juste avant l'arrêt.
 
+**Puis, toujours avant `kube-2`, contrôler la disposition de `kube-1` et la série d'etcd.** `teardown-control-plane` ne vérifie cette série qu'une fois les workers démontés : un écart découvert à ce moment serait trop tardif. Lecture seule, sans libérer `kube-1` :
+
+```bash
+ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags preflight-teardown-control-plane -e @plan-sec65.json
+pki=/etc/kubernetes/pki/etcd
+sudo crictl exec "$(sudo crictl ps -q --name '^etcd$')" etcdctl --endpoints=https://127.0.0.1:2379 \
+  --cacert=$pki/ca.crt --cert=$pki/healthcheck-client.crt --key=$pki/healthcheck-client.key \
+  endpoint status -w json | jq -r '.[].Status.version'
+```
+
+Attendre `SEC65_KUBE1_LOCAL_LAYOUT_ONLY` et une seule version, de la série du plan (`3.7.` pour v1.37.4, `3.5.` pour v1.30.14). Sinon : **NO-GO**, ne pas toucher `kube-2`.
+
 Sur `kube-2`, après sa libération native vérifiée, une seule phase à la fois :
 
 ```bash
@@ -64,7 +99,7 @@ ansible-playbook ansible/playbooks/site.yml --limit kube-2 --tags verify-teardow
 
 Attendre `SEC65_TEARDOWN_COMPLETE` puis le reçu du test indépendant. La phase atteste l'identité, le kubeconfig projeté et la CA publique de l'ancien worker, l'origine des chemins, le périmètre et le CRI vide ; elle arrête si nécessaire **ce kubelet seul**, puis exécute une seule fois `kubeadm reset phase cleanup-node` dans la version du plan (pas de tmp, ni de reset global, ni d'intervention etcd). Elle relit l'absence de résidus, masque kubelet de façon persistante, et journalise son achèvement. Le journal est créé exclusivement et synchronisé avant action. `verify-*` exige journal terminé, absence de marqueurs, CRI vide et masque persistant ; seul ce contrôle émet le reçu. Garder kubelet masqué, aucun `prepare`/join anticipé. Passer le reçu de `kube-2` à `kube-3`, puis libérer `kube-3` et exécuter les mêmes deux tags avec `--limit kube-3` dans sa session. `teardown-worker` de `kube-3` vérifie la preuve de `kube-2` avant toute écriture.
 
-Sur `kube-1`, le tag optionnel `preflight-teardown-control-plane` (mêmes plan/limit) observe le placement local **sans** tester l'appartenance etcd et **sans** armer. Un succès de ce tag ne permet pas la coupure. Après les deux reçus, et une fois libérés tous les workloads de `kube-1` **sauf** les quatre pods statiques, le pilote et le témoin valident la bascule irréversible avant de lancer :
+Sur `kube-1`, le tag `preflight-teardown-control-plane`, déjà passé avant `kube-2`, observe le placement local **sans** tester l'appartenance etcd et **sans** armer. Un succès de ce tag ne permet pas la coupure. Après les deux reçus, et une fois libérés tous les workloads de `kube-1` **sauf** les quatre pods statiques, le pilote et le témoin valident la bascule irréversible avant de lancer :
 
 ```bash
 ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags teardown-control-plane -e @plan-sec65.json -e @recus-sec65.json

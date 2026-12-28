@@ -49,7 +49,7 @@ VERSIONS = {
         },
     },
 }
-# 'termlog' : termination-log créé en 0666 par kubelet, sous un répertoire root 0750.
+# 'termlog' : termination-log créé en 0666 par kubelet (seul mode relevé), sous un répertoire root 0750.
 KINDS = {stat.S_IFDIR: 'dir', stat.S_IFREG: 'file', stat.S_IFLNK: 'link', stat.S_IFSOCK: 'socket'}
 KUBELET_STOPPED = {
     'LoadState': 'loaded', 'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'ControlPID': '0',
@@ -178,6 +178,7 @@ class Host:
             need(KINDS.get(stat.S_IFMT(st.st_mode)) == ('file' if expected == 'termlog' else expected) and
                  st.st_uid == self.owner and
                  (expected in ('socket', 'link', 'termlog') or st.st_mode & 0o022 == 0) and
+                 (expected != 'termlog' or stat.S_IMODE(st.st_mode) == 0o666) and
                  (expected not in ('file', 'termlog') or st.st_nlink == 1), 'type / propriétaire / lien refusé : ' + str(path))
         return (st.st_dev, st.st_ino, st.st_mode, st.st_ctime_ns)
 

@@ -82,6 +82,8 @@ def make_cp(root, case, control, plan):
     (root / 'var/lib/cni/networks').mkdir(parents=True)
     if case == 'cni-lease':
         CP['write'](root / 'var/lib/cni/networks/k8s-pod-network/10.0.0.9', '')
+    if case == 'termlog-mode':
+        (root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/99bbddff').chmod(0o777)
     if case == 'unknown-pod-file':
         CP['write'](root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/inconnu', '')
     if modern:
@@ -380,6 +382,7 @@ def exercise():
                 ('mount', valid, 'montage dans le périmètre'),
                 ('cni-lease', valid, 'résidu non attribué'),
                 ('unknown-pod-file', valid, 'journal de terminaison non qualifié'),
+                ('termlog-mode', valid, 'type / propriétaire / lien refusé'),
                 ('uncertain-etcd-stop', valid, 'résultat inconnu'),
                 ('interrupt', valid, 'résultat inconnu'),
                 ('interrupt-after-cut', valid, 'résultat inconnu'),
