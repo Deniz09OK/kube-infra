@@ -74,6 +74,9 @@ class Fixture:
                      'mnt/efs/owned', 'etc/cni/net.d/keep', 'var/lib/containerd/keep', 'etc/amazon/ssm/keep'):
             write(base / path, 'sentinel')
         (base / 'etc/kubernetes/manifests').mkdir()
+        # Laissés par kubelet 1.30 et par Calico sur les VM réelles.
+        (base / 'var/lib/kubelet/checkpoints').mkdir(mode=0o700)
+        (base / 'var/lib/cni/networks').mkdir(parents=True)
         (base / 'var/lib/kubelet/pki/kubelet-client-current.pem').symlink_to('kubelet-client-2026-03-01-00-00-00.pem')
         (base / 'run/containerd').mkdir(parents=True)
         self.server = socket.socket(socket.AF_UNIX)
@@ -176,6 +179,8 @@ class Cases(unittest.TestCase):
             self.assertNotIn(CLEAN, f.calls)
             self.assertFalse((f.base / PENDING).exists())
         for path, match in {'var/lib/etcd/member': 'résidu non attribué', 'etc/kubernetes/manifests/etcd.yaml': 'résidu non attribué',
+                            'var/lib/cni/networks/k8s-pod-network/10.0.0.9': 'résidu non attribué',
+                            'var/lib/kubelet/checkpoints/etat.tar': 'résidu non attribué',
                             'etc/kubernetes/admin.conf': 'marqueur hors périmètre',
                             'sys/class/dmi/id/product_uuid': 'VM ou boot différent'}.items():
             f = self.make()

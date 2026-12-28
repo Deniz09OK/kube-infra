@@ -149,7 +149,8 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                 n = next(n for n, i in container_ids.items() if op[3] == i)
                 state = 'CONTAINER_EXITED' if ' '.join(cri + ('stop', '-t', '10', op[3])) in removed else 'CONTAINER_RUNNING'
                 data = {'status': {'id': op[3], 'metadata': {'name': n}, 'annotations': {},
-                                   'state': state, 'exitCode': 137 if case == 'uncertain-etcd-stop' and n == 'etcd' else 0,
+                                   'state': state, 'exitCode': 137 if case == 'uncertain-etcd-stop' and n == 'etcd' else
+                                   {'kube-controller-manager': 2, 'kube-apiserver': 137}.get(n, 0),
                                    'labels': {'io.kubernetes.pod.uid': pod_uids[n]}, 'mounts': [
                                        {'containerPath': '/dev/termination-log',
                                         'hostPath': f'/var/lib/kubelet/pods/{pod_uids[n]}/containers/{n}/113355aa'}]},
@@ -278,6 +279,8 @@ def exercise():
                 ('external-etcd', valid, 'etcd externe ou API hors lab'),
                 ('multi-member', valid, 'membre etcd unique non attesté'),
                 ('mount', valid, 'montage dans le périmètre'),
+                ('cni-lease', valid, 'résidu non attribué'),
+                ('unknown-pod-file', valid, 'journal de terminaison non qualifié'),
                 ('uncertain-etcd-stop', valid, 'résultat inconnu'),
                 ('interrupt', valid, 'résultat inconnu'),
                 ('interrupt-after-cut', valid, 'résultat inconnu'),
@@ -294,7 +297,17 @@ def exercise():
             CP['write'](root / 'proc/net/tcp', 'head\n 0: 0100007F:094B 00000000:0000 0A 0:0 00:0 0 0 0 12345\n')
             CP['write'](root / 'proc/net/tcp6', 'head\n')
             for n, label in enumerate(('kube-scheduler', 'kube-controller-manager', 'kube-apiserver', 'etcd'), 1):
-                CP['write'](root / f'var/lib/kubelet/pods/{str(n) * 32}/containers/{label}/113355aa', '')
+                pod = root / f'var/lib/kubelet/pods/{str(n) * 32}'
+                for log in ('113355aa', '99bbddff'):  # Instance courante et redémarrage antérieur.
+                    CP['write'](pod / f'containers/{label}/{log}', '')
+                    (pod / f'containers/{label}/{log}').chmod(0o666)
+                (pod / 'plugins').mkdir()
+            (root / 'var/lib/kubelet/checkpoints').mkdir(mode=0o700)
+            (root / 'var/lib/cni/networks').mkdir(parents=True)
+            if case == 'cni-lease':
+                CP['write'](root / 'var/lib/cni/networks/k8s-pod-network/10.0.0.9', '')
+            if case == 'unknown-pod-file':
+                CP['write'](root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/inconnu', '')
             place_key(root, temp, plan, 'kube-1')
             if case != 'success':
                 run(root, case, 'teardown-control-plane', 'kube-1', inputs, 2, message)
@@ -310,6 +323,7 @@ def exercise():
             else:
                 run(root, case, 'teardown-control-plane', 'kube-1', valid, 0, message)
                 assert not (root / 'var/lib/etcd/member').exists()
+                assert not (root / 'var/lib/cni/networks').exists()
                 cp_proof = proof(run(root, 'control-plane-verify', 'verify-teardown-control-plane', 'kube-1', valid, 0, 'SEC65_RECEIPT:'))
                 run(root, 'no-destructive-replay', 'teardown-control-plane', 'kube-1', valid, 2, 'utiliser la vérification')
                 out = run(first, 'prepare-blocked', 'prepare', 'kube-2', valid, 2, 'preuve manquante : kube-1')

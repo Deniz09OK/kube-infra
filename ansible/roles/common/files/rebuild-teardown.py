@@ -35,6 +35,10 @@ KUBE_FILES = ('admin.conf', 'super-admin.conf', 'controller-manager.conf', 'sche
 KUBE_PKI = ('ca', 'apiserver', 'apiserver-kubelet-client', 'front-proxy-ca', 'front-proxy-client',
             'apiserver-etcd-client', 'etcd/ca', 'etcd/server', 'etcd/peer', 'etcd/healthcheck-client')
 PUB_PREFIX = bytes.fromhex('302a300506032b6570032100')  # SubjectPublicKeyInfo Ed25519.
+# Codes relevés sur v1.30.14 après « crictl stop -t 10 » : le controller-manager (PID 1) sort en 2 sur
+# SIGTERM, l'API dépasse 10 s de drainage. etcd, seul à porter un état, doit s'arrêter proprement.
+EXITS = {'kube-scheduler': (0, 143), 'kube-controller-manager': (0, 2, 143),
+         'kube-apiserver': (0, 137, 143), 'etcd': (0,)}
 BEGIN = 'BEGIN'
 COMPLETE = 'COMPLETE'
 
@@ -183,7 +187,7 @@ def cp_files(host, worker, pod_paths):
     paths = dict.fromkeys(KUBE_DIRS, 'dir') | dict.fromkeys(KUBE_FILES, 'file')
     paths |= {f'manifests/{name}.yaml': 'file' for name in STATIC}
     paths |= {f'pki/{name}.{ext}': 'file' for name in KUBE_PKI for ext in ('crt', 'key')}
-    host.expect_absent('/var/lib/cni/networks', 'dir')
+    host.tree(worker['NETWORKS'], {})
     return {base: host.tree(base, allow) for base, allow in
             ((KUBE, paths), ('/var/lib/kubelet', worker['WORKER_ENTRIES'] | pod_paths))}
 
@@ -239,7 +243,7 @@ def sandbox(host, node, view):
         pods[name], uids[name] = ident, uid
         path = 'pods/' + uid
         pod_paths.update(dict.fromkeys((path, path + '/containers', path + '/containers/' + name,
-                                       path + '/volumes', path + '/volume-subpaths'), 'dir'))
+                                       path + '/plugins', path + '/volumes', path + '/volume-subpaths'), 'dir'))
         pod_paths[path + '/etc-hosts'] = 'file'
     need(set(pods) == set(STATIC), 'sandbox statique incomplet')
     for c in read_json(host, CRI + ('ps', '-a', '-o', 'json'))['containers']:
@@ -262,7 +266,11 @@ def sandbox(host, node, view):
             tail = mount['hostPath'].removeprefix('/var/lib/kubelet/' + parent)
             if mount['containerPath'] == '/dev/termination-log':
                 need(re.fullmatch('[a-f0-9]{8}', tail), 'chemin du journal de terminaison non qualifié')
-                pod_paths[parent + tail] = 'file'
+                # kubelet garde un journal de terminaison par redémarrage du conteneur.
+                for log in host.path('/var/lib/kubelet/' + parent).iterdir():
+                    need(re.fullmatch('[a-f0-9]{8}', log.name), 'journal de terminaison non qualifié')
+                    pod_paths[parent + log.name] = 'termlog'
+                need(parent + tail in pod_paths, 'journal de terminaison courant absent')
     return tuple((name, pods[name], containers[name]) for name in STATIC), pod_paths
 
 
@@ -375,7 +383,7 @@ def control(host, plan, ip, worker, cp, journal):
             host.run(CRI + ('stop', '-t', '10', container), timeout=15)
             stopped = read_json(host, CRI + ('inspect', '-o', 'json', container))['status']
             need(stopped['id'] == container and stopped['state'] == 'CONTAINER_EXITED' and
-                 stopped['exitCode'] in ((0,) if name == 'etcd' else (0, 143)), 'arrêt de conteneur non confirmé')
+                 stopped['exitCode'] in EXITS[name], 'arrêt de conteneur non confirmé')
             host.run(CRI + ('rm', container), timeout=8)
             host.run(CRI + ('stopp', pod), timeout=15)
             stopped = read_json(host, CRI + ('inspectp', '-o', 'json', pod))['status']
@@ -402,6 +410,7 @@ def control(host, plan, ip, worker, cp, journal):
         need(cp_files(host, worker, pod_paths) == files, 'dérive des fichiers kubeadm après démontage etcd')
         log('CLEANUP_STATIC_FILES')
         cp_cleanup(host, cp, files, fence)
+        host.drop_networks()
         fence()
         unit(host, masked=True)
         clean(host, worker)
@@ -492,6 +501,7 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
                 unit(host, active=True)
                 host.run((SYSTEMCTL, 'stop', UNIT), timeout=20)
             log('CLEANUP_WORKER')
+            host.drop_networks()
             need(worker['execute'](host, action, name, plan, api), 'nettoyage worker non démontré')
             topology(host, node, worker)
             mask(host)
