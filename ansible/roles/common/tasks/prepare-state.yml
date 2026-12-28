@@ -1,0 +1,5 @@
+---
+- name: Refuser toute préparation par-dessus un état de cluster
+  ansible.builtin.assert:
+    that: kube_existing_paths | length == 0
+    fail_msg: "État Kubernetes présent : {{ kube_existing_paths }}. Examiner le runbook, aucun reset automatique."

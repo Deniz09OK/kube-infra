@@ -42,7 +42,7 @@ Le lab n'a pas de LoadBalancer cloud : la seule IP publique stable est celle de 
 
 ## Dashboard
 
-Le dashboard est actif mais **non expose** : pas d'IngressRoute, et l'entrypoint `traefik` est absent du Service. Pour y acceder :
+Le dashboard est actif mais **non expose** : pas d'IngressRoute, et l'entrypoint `traefik` est absent du Service. La commande ci-dessous n'ecoute que sur la machine ou elle est lancee ; sur `kube-1`, elle ne rend pas le dashboard accessible depuis un poste ([acces reels](../../docs/exploitation.md#accès-depuis-lextérieur)) :
 
 ```bash
 kubectl -n traefik port-forward deploy/traefik 8080:8080
@@ -53,11 +53,11 @@ kubectl -n traefik port-forward deploy/traefik 8080:8080
 
 Le rendu de `helmCharts` exige `kustomize.buildOptions: --enable-helm` dans `argocd-cm` (voir `base/argocd/patch-argocd-cm.yaml`).
 
-- **Nouveau cluster** : le bootstrap `kubectl apply -k base/argocd --server-side` inclut deja l'option.
-- **Cluster existant** : il faut appliquer l'option **une fois a la main**. Sinon ArgoCD ne peut plus generer les manifests de `kube-infra`, et donc pas non plus le patch qui l'active :
+- **Nouveau cluster** : `scripts/cluster.py reconstruire` installe `base/argocd`, qui inclut deja l'option.
+- **Cluster existant** : il faut appliquer l'option **une fois a la main**, avec le nom de gestionnaire d'Argo CD (`argocd-controller`, sinon conflit : voir le [runbook](../../docs/SEC-65-findings.md#bootstrap-gitops-sans-prune)). Sinon ArgoCD ne peut plus generer les manifests de `kube-infra`, et donc pas non plus le patch qui l'active :
 
   ```bash
-  kubectl apply -k base/argocd --server-side
+  kubectl apply --server-side --field-manager=argocd-controller -k base/argocd
   ```
 
 ## Verification (criteres d'acceptation)
@@ -68,9 +68,9 @@ kubectl -n argocd get application kube-infra   # Synced / Healthy
 curl -i http://<IP publique kube-1>        # 404 page not found (repondu par Traefik)
 ```
 
-Rendu local identique a ArgoCD (meme image, donc memes kustomize et helm) :
+Rendu local avec les binaires de l'image Argo CD SEC-65 ; `base/traefik` seul ne fait pas les remplacements de `base` :
 
 ```bash
-docker run --rm -v "$PWD:/work" -w /work --entrypoint kustomize \
-  quay.io/argoproj/argocd:v3.5.6 build --enable-helm base/traefik
+docker run --rm -v "$PWD:/work:ro" --entrypoint sh quay.io/argoproj/argocd:v3.6.7 -c \
+  'cp -r /work/base /tmp/base && kustomize build --enable-helm --helm-kube-version 1.37.4 /tmp/base/traefik'
 ```

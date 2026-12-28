@@ -40,7 +40,7 @@ Si `curl` affiche l'issuer `TRAEFIK DEFAULT CERT`, le challenge n'est pas termin
 
 ## Retrait (apres validation, et avant SEC-22)
 
-1. Retirer la ligne `whoami/` (et son commentaire) de `base/kustomization.yaml`. ArgoCD supprime le namespace (`prune: true`).
+1. Retirer la ligne `whoami/` (et son commentaire) de `base/kustomization.yaml`. ArgoCD ne supprime pas le namespace tout seul (pas de `prune`) : voir [retirer un composant](../../docs/gitops.md#ajouter-un-composant-dans-base).
 2. Retirer `additionalValuesFiles` de `base/traefik/kustomization.yaml`. **Obligatoire avant cert-manager** : tant que ce resolver existe, Traefik intercepte `/.well-known/acme-challenge/` et repond 404 aux challenges HTTP-01 des autres solvers.
 
 Le dossier peut rester dans le repo : il n'est plus deploye. SEC-22 peut le reactiver pour tester cert-manager, en remplacant l'annotation `router.tls.certresolver` par `cert-manager.io/cluster-issuer` et un bloc `spec.tls`.

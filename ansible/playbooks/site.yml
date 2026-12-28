@@ -1,29 +1,154 @@
 ---
-- name: Prérequis système pour Kubernetes
+- name: Reconstruire un seul nœud depuis sa session SSM locale
   hosts: k8s_cluster
-  become: true
-  gather_facts: true
-  roles:
-    - prerequisites
-
-- name: Installation de containerd et Kubernetes
-  hosts: k8s_cluster
-  become: true
   gather_facts: false
-  roles:
-    - containerd
-    - kubernetes
+  strategy: linear
+  any_errors_fatal: true
+  vars:
+    sec65_transition_phases: [teardown-worker, verify-teardown-worker, preflight-teardown-control-plane,
+                              teardown-control-plane, verify-teardown-control-plane,
+                              verify-data-control-plane, archive-campaign, wipe-node,
+                              efs]  # Avec ou sans cluster sur l'hôte : ses traces ne sont pas lues.
+  pre_tasks:
+    - name: Exiger une phase explicite et un seul nœud local
+      ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
+      tags: always
 
-- name: Initialisation du control plane
-  hosts: control_plane
-  become: true
-  gather_facts: false
-  roles:
-    - control_plane
+    - name: Lire l'identité et les facts de la VM sans élévation
+      ansible.builtin.setup:
+        gather_subset: "{{ ['!all', '!min', 'distribution', 'architecture', 'user', 'network']
+          if ansible_run_tags[0] in sec65_transition_phases
+          else ['all'] }}"
+      tags: always
 
-- name: Rattachement des workers au cluster
-  hosts: workers
-  become: true
-  gather_facts: false
-  roles:
-    - workers
+    - name: Vérifier OS, identité et adresses avant toute modification
+      ansible.builtin.import_tasks: ../roles/common/tasks/identity.yml
+      tags: always
+
+    # Avec linear et any_errors_fatal, aucun hôte ne prépare avant la réussite du préflight.
+    - name: Exiger net.ipv4.ip_forward à 1 avant toute préparation
+      ansible.builtin.command:
+        argv: [sysctl, -n, net.ipv4.ip_forward]
+        strip_empty_ends: false
+      register: kube_ip_forward
+      changed_when: false
+      failed_when: kube_ip_forward.rc != 0 or kube_ip_forward.stdout_lines != ['1']
+      tags: prepare
+
+    - name: Exiger l'absence de swap actif sans modifier l'OS
+      ansible.builtin.assert:
+        that: ansible_facts.swaptotal_mb | int == 0
+        fail_msg: Swap actif ; faire qualifier la politique hôte séparément (aucun swapoff ni changement fstab).
+      tags: prepare
+
+    - name: Chercher les traces d'une initialisation présente ou interrompue
+      become: true
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop:
+        - /etc/kubernetes/admin.conf
+        - /etc/kubernetes/super-admin.conf
+        - /etc/kubernetes/kubelet.conf
+        - /etc/kubernetes/bootstrap-kubelet.conf
+        - /etc/kubernetes/manifests/kube-apiserver.yaml
+        - /etc/kubernetes/manifests/kube-controller-manager.yaml
+        - /etc/kubernetes/manifests/kube-scheduler.yaml
+        - /etc/kubernetes/manifests/etcd.yaml
+        - /etc/kubernetes/pki/ca.crt
+        - /etc/kubernetes/pki/ca.key
+        - /var/lib/etcd/member
+        - /var/lib/kubelet/config.yaml
+        - /var/lib/kubelet/kubeadm-flags.env
+        - /var/lib/kubelet/pki/kubelet-client-current.pem
+        - /var/lib/cni/networks
+      register: kube_state_markers
+      when: ansible_run_tags[0] not in sec65_transition_phases
+      tags: always
+
+    - name: Classer l'état local sans l'altérer
+      ansible.builtin.set_fact:
+        kube_existing_paths: "{{ kube_state_markers.results | selectattr('stat.exists') | map(attribute='item') | list }}"
+      when: ansible_run_tags[0] not in sec65_transition_phases
+      tags: always
+
+  tasks:
+    - name: Monter EFS, ou vérifier son montage sans rien changer
+      become: true
+      ansible.builtin.import_role:
+        name: efs
+      tags: [never, efs]
+
+    - name: Vérifier que la préparation est autorisée
+      ansible.builtin.import_tasks: ../roles/common/tasks/prepare-state.yml
+      tags: [prepare, enable-forwarding]
+
+    - name: Activer le routage IPv4 d'une VM vierge ou remise à nu
+      ansible.builtin.import_tasks: ../roles/prerequisites/tasks/forwarding.yml
+      tags: [never, enable-forwarding]
+
+    - name: Relever un éventuel journal de démontage avant prepare
+      become: true
+      ansible.builtin.stat:
+        path: /var/lib/kube-sec65
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: sec65_transaction
+      tags: prepare
+
+    - name: Exiger la fin du démontage de toute la flotte avant prepare
+      ansible.builtin.import_tasks: ../roles/common/tasks/rebuild-teardown.yml
+      tags: prepare
+
+    - name: Préparer le système, le runtime et les RPM
+      become: true
+      tags: prepare
+      block:
+        - ansible.builtin.import_role:
+            name: prerequisites
+        - ansible.builtin.import_role:
+            name: containerd
+        - ansible.builtin.import_role:
+            name: kubernetes
+
+        - name: Vérifier les trois sysctl effectifs en fin de préparation
+          ansible.builtin.command:
+            argv: [sysctl, -n, "{{ item }}"]
+            strip_empty_ends: false
+          loop:
+            - net.bridge.bridge-nf-call-iptables
+            - net.bridge.bridge-nf-call-ip6tables
+            - net.ipv4.ip_forward
+          register: kube_sysctl_after
+          changed_when: false
+          failed_when: kube_sysctl_after.rc != 0 or kube_sysctl_after.stdout_lines != ['1']
+
+    - name: Initialiser ou vérifier le control plane
+      become: true
+      tags: [control-plane, join-token]
+      block:
+        - name: Exécuter la phase control-plane ou join-token
+          ansible.builtin.include_role:
+            name: control_plane
+
+    - name: Joindre ou vérifier un worker
+      become: true
+      tags: worker
+      block:
+        - name: Exécuter la phase worker
+          ansible.builtin.include_role:
+            name: workers
+
+    - name: Appliquer ou vérifier le démontage séquentiel SEC-65
+      ansible.builtin.import_tasks: ../roles/common/tasks/rebuild-teardown.yml
+      tags: [never, teardown-worker, verify-teardown-worker, teardown-control-plane, verify-teardown-control-plane,
+             verify-data-control-plane, archive-campaign, wipe-node]
+
+    - name: Contrôler la disposition locale kube-1 sans démontage
+      ansible.builtin.import_tasks: ../roles/control_plane/tasks/teardown_preflight.yml
+      tags: [never, preflight-teardown-control-plane]

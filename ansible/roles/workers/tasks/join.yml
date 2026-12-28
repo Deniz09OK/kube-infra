@@ -1,0 +1,21 @@
+---
+- name: Examiner le répertoire du jeton sans suivre de lien
+  ansible.builtin.stat:
+    path: "{{ kube_bootstrap_token_file | dirname }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: kube_token_parent
+
+- name: Vérifier le fichier du jeton sans le lire
+  ansible.builtin.stat:
+    path: "{{ kube_bootstrap_token_file }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: kube_token_file
+
+- name: Prendre en charge exclusivement le fichier autorisé
+  ansible.builtin.import_tasks: consume-token.yml

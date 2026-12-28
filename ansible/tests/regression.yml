@@ -1,0 +1,56 @@
+---
+- name: Exécuter les garde-fous du rôle avec un inventaire et des outils factices
+  hosts: all
+  connection: local
+  gather_facts: false
+  any_errors_fatal: true
+  vars_files:
+    - ../inventory/group_vars/k8s_cluster.yml
+  tasks:
+    - name: Exécuter le garde-fou de phase réel
+      ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
+      tags: always
+
+    - name: Exécuter le garde-fou d'identité réel sur des facts synthétiques
+      ansible.builtin.import_tasks: ../roles/common/tasks/identity.yml
+      vars:
+        kube_bootstrap_token_file: /run/kube-sec65.token
+        ansible_facts: "{{ fixture_facts }}"
+      tags: always
+
+    - name: Exécuter le garde-fou de préparation sans préparer la machine
+      ansible.builtin.import_tasks: ../roles/common/tasks/prepare-state.yml
+      tags: prepare
+
+    - name: Exécuter le rôle control plane avec kubeadm et kubectl factices
+      environment:
+        TMPDIR: "{{ fixture_tmpdir }}"
+      tags: [control-plane, join-token]
+      block:
+        - name: Charger le rôle control plane comme dans le playbook de déploiement
+          ansible.builtin.include_role:
+            name: control_plane
+
+    - name: Inspecter l'entrée worker dans le répertoire de test
+      ansible.builtin.stat:
+        path: "{{ fixture_token }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      register: fixture_stat
+      tags: worker
+
+    - name: Exécuter la prise en charge réelle du jeton sans exiger root dans le test
+      ansible.builtin.import_role:
+        name: workers
+        tasks_from: consume-token.yml
+      vars:
+        kube_bootstrap_token_file: "{{ fixture_token }}"
+        kube_api_private_ip: 127.0.0.1
+        kube_control_plane_endpoint: "127.0.0.1:{{ fixture_port }}"
+        kube_token_parent:
+          stat: {isdir: true, uid: 0, gid: 0, mode: '0755'}
+        kube_token_file:
+          stat: "{{ fixture_stat.stat | combine({'uid': 0, 'gid': 0}) }}"
+      tags: worker

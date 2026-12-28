@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - cluster-domain.yaml
   - argocd/
+  - argocd/appproject.yaml
   - headlamp/
   - traefik/
   # Service de test jetable (SEC-21) : a retirer apres validation (cf. whoami/README.md)

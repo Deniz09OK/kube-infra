@@ -1,0 +1,40 @@
+---
+- name: Prouver la configuration chargée par le service containerd sur le socket attendu
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/common/files/containerd-state.py') }}"
+    stdin: "{{ lookup('ansible.builtin.template', playbook_dir ~ '/../roles/containerd/templates/config.toml.j2') }}"
+    stdin_add_newline: false
+  changed_when: false
+
+- name: Interroger le runtime CRI v1 du socket explicitement prévu
+  ansible.builtin.command:
+    argv: [crictl, --runtime-endpoint, "{{ kube_cri_socket }}", --image-endpoint, "{{ kube_cri_socket }}", --timeout, 8s, info]
+  register: kube_cri_live
+  changed_when: false
+
+- name: Exiger RuntimeReady et les cgroups systemd du runtime en cours
+  vars:
+    cri_status: "{{ kube_cri_live.stdout | from_json }}"
+    runtime_ready: "{{ cri_status.status.conditions | selectattr('type', 'equalto', 'RuntimeReady') | list }}"
+    cri_containerd: "{{ cri_status.config.containerd }}"
+  ansible.builtin.assert:
+    that:
+      - runtime_ready | length == 1
+      - runtime_ready[0].status is true
+      - cri_containerd.defaultRuntimeName == 'runc'
+      - cri_containerd.runtimes.runc.options.SystemdCgroup is true
+    fail_msg: CRI non prêt ou cgroups divergents sur le socket prévu. NetworkReady peut attendre le CNI.
+
+- name: Vérifier aussi que le service images CRI répond sur le même socket
+  ansible.builtin.command:
+    argv: [crictl, --runtime-endpoint, "{{ kube_cri_socket }}", --image-endpoint, "{{ kube_cri_socket }}", --timeout, 8s, imagefsinfo]
+  changed_when: false
+
+- name: Signaler le résultat CRI et l'écart de pause upstream non contourné
+  ansible.builtin.debug:
+    msg: >-
+      CRI PASS : service, socket, RuntimeReady et cgroups systemd validés.
+      Attention : SEC-65 charge {{ containerd_pause_image }} ; kubeadm v1.37.4 référence registry.k8s.io/pause:3.10.2.

@@ -1,0 +1,30 @@
+---
+- name: Vérifier qu'aucun fichier de jeton précédent ne reste en attente
+  ansible.builtin.stat:
+    path: "{{ kube_bootstrap_token_file }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  register: kube_previous_token
+
+- name: Ne jamais écraser un jeton existant
+  ansible.builtin.assert:
+    that: not kube_previous_token.stat.exists
+    fail_msg: Retirer le fichier du jeton précédent après transfert ou expiration, puis relancer la phase.
+
+- name: Générer un jeton à durée de vie de dix minutes, sans l'afficher
+  ansible.builtin.command: kubeadm token create --kubeconfig /etc/kubernetes/admin.conf --ttl 10m
+  register: kube_generated_token
+  no_log: true
+
+- name: Conserver le jeton provisoirement en mémoire disque, accessible uniquement à root
+  ansible.builtin.copy:
+    content: "{{ kube_generated_token.stdout | trim }}\n"
+    dest: "{{ kube_bootstrap_token_file }}"
+    owner: root
+    group: root
+    mode: "0600"
+    force: false
+  diff: false
+  no_log: true
