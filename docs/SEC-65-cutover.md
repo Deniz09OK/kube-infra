@@ -40,6 +40,7 @@ La commande crée **une fois** par campagne, sur chaque VM, une clé de signatur
 | `run_id` | UUID de campagne nouveau, minuscules, identique sur les trois nœuds |
 | `ca_file_sha256` | SHA-256 du **fichier** `/etc/kubernetes/pki/ca.crt` public de l'ancien kube-1 ; pas l'empreinte SPKI de join |
 | `not_before`, `not_after` | Entiers epoch UTC ; intervalle strictement positif, ≤ 3600 s |
+| `renews` | Absent au départ. Plan précédent de la même campagne, après une [nouvelle fenêtre](#fenêtre-passée-ou-vm-redémarrée) |
 | `nodes` | Exactement `kube-1`, `kube-2`, `kube-3`. Pour chacun : `role` (`control-plane` ou `worker`), `uuid` (DMI, minuscules), `boot` (`/proc/sys/kernel/random/boot_id`), `root_dev` (`findmnt -no MAJ:MIN /` après qualification du support), `private_ip` (respectivement `10.0.0.98`, `10.0.0.212`, `10.0.0.213`), `kubelet_name` (ancien nom Kubernetes vérifié ; pas nécessairement le nom d'inventaire), `receipt_key` (base64 DER public obtenu dans **cette** session) |
 
 Le hash canonique du plan lie chaque signature à la fenêtre, à la CA publique et aux identités/boots/clefs distincts. Une signature est une preuve seulement si la clé publique a été recueillie sur le bon hôte (la commande vérifie le nom de la VM à chaque session) et que le contrôle des comptes privilégiés est maintenu. Aucun nouveau secret partagé. Après chaque vérification, la commande ajoute aux reçus la partie base64 après `SEC65_RECEIPT:`. Aucun jeton Kubernetes ni contenu de kubeconfig dans ces fichiers. Ne pas remettre en circulation d'anciennes preuves.
@@ -66,12 +67,76 @@ Cette phase vérifie signatures, identité, sockets/PID CRI, listener etcd, chem
 ## 4. Arrêt, réconciliation et reprise
 
 - Refus avant `BEGIN` : ne pas « réparer » l'hôte pour faire passer la garde. Relever le premier écart (cible, montage, workload, rôle, preuve, fenêtre) et confirmer dans la session d'origine que la phase n'a commencé aucune action. Une lecture ou une nouvelle tentative **explicitement autorisée**, après levée de l'écart et sans tentative précédente indéterminée, n'est pas un retry automatique.
-- Erreur, timeout, interruption, réponse inattendue **après `BEGIN`** ou résultat inconnu : verrouiller la maintenance, **ne pas relancer**, ne pas démasquer, redémarrer, supprimer ou réécrire un témoin. Relire le journal `/var/lib/kube-sec65/teardown.log`, collecter seulement ses métadonnées et le code retour avec l'identité de session ; vérifier que l'ancien processus et tout job systemd/CRI sont terminés ; contrôler localement état unité, sandboxes, montages et arborescences. Le marqueur worker historique sous `/run` est secondaire et peut disparaître au reboot, pas le journal. Reboot ou plan différent ne réarme pas. Sans `COMPLETE` concordant, même si les chemins semblent vides, pas de signature ni de `prepare`, et pas d'adoption automatique du journal. Après `IRREVERSIBLE_ETCD_DELETE`, traiter l'ancien état comme perdu jusqu'à preuve contraire. Toute décision de reprise ou de récupération de l'infrastructure est une procédure distincte, approuvée et revue ; ne pas inventer un rollback.
-- Avec `COMPLETE` concordant dans le même boot et dans la fenêtre, répéter uniquement `verify-*` avant le début de `prepare`, si une sortie a été perdue. Un nouveau démontage est refusé. Ne jamais créer un nouveau plan pour contourner un délai ou un journal. Les journaux, les clés locales et les preuves ne doivent pas être effacés ; la seule rotation admise est [l'archivage](#6-nouvelle-campagne-sur-les-mêmes-hôtes), une fois le nœud reconstruit.
+- Erreur, timeout, interruption, réponse inattendue **après `BEGIN`** ou résultat inconnu : verrouiller la maintenance, **ne pas relancer**, ne pas démasquer, redémarrer, supprimer ou réécrire un témoin. Relire le journal `/var/lib/kube-sec65/teardown.log`, collecter seulement ses métadonnées et le code retour avec l'identité de session ; vérifier que l'ancien processus et tout job systemd/CRI sont terminés ; contrôler localement état unité, sandboxes, montages et arborescences. Le marqueur worker historique sous `/run` est secondaire et peut disparaître au reboot, pas le journal. Reboot ou plan différent ne réarme pas. Sans `COMPLETE` concordant, même si les chemins semblent vides, pas de signature ni de `prepare`, et pas d'adoption automatique du journal. Après `IRREVERSIBLE_ETCD_DELETE`, traiter l'ancien état comme perdu jusqu'à preuve contraire. La suite est une [décision humaine](#journal-ouvert-ou-unknown_or_partial) ; ne pas inventer un rollback.
+- Avec `COMPLETE` concordant, répéter `verify-*` est sans danger si une sortie a été perdue. Un nouveau démontage est refusé. Les journaux, les clés locales et les preuves ne doivent pas être effacés ; la seule rotation admise est [l'archivage](#6-nouvelle-campagne-sur-les-mêmes-hôtes), une fois le nœud reconstruit.
+
+Toujours commencer par `scripts/cluster.py controle --reprendre`, qui ne modifie rien :
+
+| Constat | Suite |
+| --- | --- |
+| Dans la fenêtre, aucun redémarrage | `reconstruire --reprendre` |
+| Fenêtre passée ou VM redémarrée, démontage fini ou partiel | [Nouvelle fenêtre](#fenêtre-passée-ou-vm-redémarrée) |
+| Remise à nu interrompue | `reconstruire --reprendre` la termine ([détail](#remise-à-nu)) |
+| `démontage interrompu en cours d'action` | [Décision humaine](#journal-ouvert-ou-unknown_or_partial), jamais de reprise automatique |
+| `état partiel` | Une trace de cluster, un conteneur ou un runtime en panne est nommé. En chercher la cause ; ne pas effacer la trace pour passer |
+
+### Fenêtre passée ou VM redémarrée
+
+```bash
+scripts/cluster.py controle --reprendre
+scripts/cluster.py reconstruire --reprendre      # taper : kube-securepods:nouvelle-fenetre
+```
+
+Mêmes options `--accepter-perte` et même commit qu'au départ. Cela couvre deux cas :
+
+- **Les trois nœuds sont démontés** : la suite est la remise à nu si elle est demandée, puis `prepare`.
+- **Démontage partiel** (`kube-2` fini, `kube-3` ou `kube-1` encore en service) : le démontage continue sur les nœuds restants. Le contrôle des données est refait ; un PV, un PVC ou une clé Sealed Secrets non accepté entraîne un refus.
+
+La commande relit les trois VM après la confirmation et s'arrête si leur état a changé. Elle ouvre ensuite une heure pour **la même campagne** : le nouveau plan contient l'ancien sous la clé `renews`. Chaque VM vérifie que seuls `not_before`, `not_after` et les `boot` diffèrent, et que son journal appartient à l'un des deux. Toutes les autres gardes restent. Les anciens reçus ne valent plus : chaque nœud démonté repasse `verify-teardown-*`, qui constate l'absence de marqueur et de conteneur avant de signer. Rien n'est effacé ni réécrit dans `/var/lib/kube-sec65`. On peut recommencer si cette fenêtre expire aussi.
+
+- Après un redémarrage, un kubelet déjà activé par `prepare` se relance en boucle, faute de configuration. `prepare` l'arrête, dans ce seul cas. Si `controle` le voit actif à cet instant (`état partiel (kubelet actif)`), relancer `controle`.
+- Si `kube-1` est déjà reconstruit, `prepare` était fini partout : il n'y a rien à renouveler, les workers sont joints avec la confirmation habituelle.
+- Le numéro du disque racine (`root_dev`) n'est pas renouvelé. S'il change au redémarrage, la VM refuse (`support racine`) : décision du responsable, comme ci-dessous.
+
+### Journal ouvert ou UNKNOWN_OR_PARTIAL
+
+Le démontage de ce nœud a commencé sans preuve de fin. **Le responsable du lab décide**, une seconde personne relit le constat, et la décision est notée dans le ticket. Ne pas redémarrer la VM avant le constat.
+
+Constater, sur la VM, sans rien modifier :
+
+```bash
+pgrep -af 'ansible-playbook|kubeadm|crictl|SEC-65 teardown'     # doit être vide : sinon attendre la fin
+sudo cat /var/lib/kube-sec65/teardown.log                       # dernière action commencée
+systemctl show -p Id,LoadState,ActiveState,MainPID kubelet.service containerd.service
+C="sudo crictl -r unix:///run/containerd/containerd.sock -i unix:///run/containerd/containerd.sock"; $C pods; $C ps -a
+sudo find /etc/kubernetes /var/lib/kubelet /var/lib/etcd /var/lib/cni/networks -ls
+findmnt -o TARGET,SOURCE,FSTYPE; ls -l /run/kube-sec65*
+```
+
+Une commande en erreur n'est pas un constat vide.
+
+- **A. Tout est effacé** : aucun fichier dans ces arborescences (dossiers vides admis), aucun pod ni conteneur, kubelet inactif. Masquer kubelet s'il ne l'est pas (`sudo systemctl mask kubelet.service`), retirer `/run/kube-sec65-worker-teardown.pending` s'il existe, puis clore le journal. Ne rien y effacer, écrire le nom en ASCII :
+
+  ```bash
+  sudo cp -p /var/lib/kube-sec65/teardown.log /var/lib/kube-sec65/teardown.log.avant-reconciliation
+  printf 'RECONCILED %s %s\nCOMPLETE\n' NOM_DU_RESPONSABLE "$(date -u +%FT%TZ)" | sudo tee -a /var/lib/kube-sec65/teardown.log
+  ```
+
+  Continuer avec `controle --reprendre`. Cette ligne ne remplace pas le contrôle : `verify-teardown-*` relit l'état et refuse s'il reste une trace.
+- **B. Rien n'est effacé** : tous les fichiers du nœud sont présents et le journal ne contient ni `CLEANUP_WORKER`, ni `IRREVERSIBLE_ETCD_DELETE`. Remettre le nœud en service (`sudo systemctl unmask kubelet.service`, puis `start`), attendre qu'il soit `Ready`, puis mettre le journal de côté, sans le supprimer :
+
+  ```bash
+  sudo mv /var/lib/kube-sec65/teardown.log "/var/lib/kube-sec65/teardown.log.abandonne-$(date -u +%Y%m%dT%H%M%SZ)"
+  ```
+
+  Continuer avec `controle --reprendre`. S'il répond qu'aucune reconstruction n'a commencé, lancer `reconstruire` sans `--reprendre`.
+- **C. Effacement incomplet**, ou doute : pas de commande toute faite. Le responsable choisit entre remplacer la VM et finir à la main, uniquement sur les fichiers listés par `find` et sans montage dessous. Sur un worker, la commande de la phase est `kubeadm reset phase cleanup-node --cert-dir=/etc/kubernetes/pki --cri-socket=unix:///run/containerd/containerd.sock --cleanup-tmp-dir=false`. Sur `kube-1`, après `IRREVERSIBLE_ETCD_DELETE`, l'ancien cluster est perdu. Une fois tout effacé, revenir au cas A.
+
+Un journal vide ou sans ligne `BEGIN` se traite de la même façon, y compris `wipe.log`.
 
 ## 5. Reconstruction et recette
 
-Avec les **trois reçus** et la même fenêtre, sur les trois VM, un nœud à la fois : `enable-forwarding`, puis `prepare` deux fois ; le second passage doit rester à `changed=0`.
+Avec les **trois reçus** et dans la fenêtre du plan, sur les trois VM, un nœud à la fois : `enable-forwarding`, puis `prepare` deux fois ; le second passage doit rester à `changed=0`.
 
 `enable-forwarding` ne tourne que sans cluster sur l'hôte. Elle règle `net.ipv4.ip_forward=1` et l'écrit dans `/etc/sysctl.d/k8s.conf` si ce fichier n'existe pas, pour que le routage survive à l'arrêt quotidien des VM. Un fichier existant n'est pas remplacé.
 
@@ -97,7 +162,9 @@ La commande archive la campagne précédente avant d'en ouvrir une nouvelle. Pou
 - `/etc/kubernetes`, `/var/lib/kubelet`, `/var/lib/etcd`, `/etc/containerd`, `/var/lib/containerd` (images et conteneurs), `/run/containerd`, `/etc/cni`, `/opt/cni`, `/var/lib/cni`, `/var/lib/calico`, `/var/log/calico`, `/var/log/pods`, `/var/log/containers` ;
 - le dépôt dnf `kubernetes` et sa clé, `/etc/modules-load.d/k8s.conf`, `/etc/sysctl.d/k8s.conf`, `/etc/sysconfig/kubelet`, la copie du manifeste Calico, le masque et les liens d'activation des deux services.
 
-Elle refuse, avant toute action, si un conteneur ou une trace de cluster subsiste, si un montage se trouve dans ce périmètre, ou si un paquet hors liste dépend de ceux à retirer. Elle utilise `rpm -e`, qui ne retire jamais plus que la liste reçue, là où `dnf remove` étendrait la transaction. Interrompue, elle ne se relance pas : même règle que le démontage.
+Elle refuse, avant toute action, si un conteneur ou une trace de cluster subsiste, si un montage se trouve dans ce périmètre, ou si un paquet hors liste dépend de ceux à retirer. Elle utilise `rpm -e`, qui ne retire jamais plus que la liste reçue, là où `dnf remove` étendrait la transaction. `controle` fait ce même test rpm à l'avance, sans root et sans rien modifier ; en cas de refus, reconstruire sans `--remise-a-nu`.
+
+Interrompue, elle bloque `prepare` et se termine avec `reconstruire --reprendre`, même sans répéter `--remise-a-nu`. Elle refait ses contrôles, reprend les mêmes listes sur ce qui reste et complète son journal. Elle refuse si la première exécution tourne encore, si un conteneur vit toujours, si une trace de cluster est apparue ou si le journal vient d'une autre campagne. Le journal du démontage, lui, n'est jamais repris.
 
 **Cela approche une VM vierge sans l'être.** Restent en place : les dépendances installées avec ces paquets, la clé GPG connue de rpm, le cache dnf, les modules noyau chargés, les sysctl actifs, les interfaces et règles réseau de Calico et kube-proxy, `/run/calico` (ces éléments en mémoire disparaissent au redémarrage), Ansible dans `/home/ec2-user/sec65` et les journaux de `/var/lib/kube-sec65`. EFS, l'agent SSM, `amazon-efs-utils`, le réseau et le noyau ne sont jamais touchés. Seule une instance neuve prouve le cas « VM vierge ».
 
@@ -121,4 +188,4 @@ Les relevés v1.37.4 utilisés par les tests sont dans `ansible/tests/releves/`.
 
 ## Preuves hors lab reproductibles
 
-`ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" ansible-playbook -i ansible/tests/inventory.yml --syntax-check ansible/playbooks/site.yml` puis `python3 ansible/tests/rebuild_teardown.py` et `python3 ansible/tests/cluster_command.py` depuis l'archive patchée. Le second lance la vraie commande contre trois fausses VM : vrai bash, vrai chiffrement, Kubernetes et Ansible simulés. Le premier lance le vrai `site.yml` et le code exact : namespace réseau isolé, UID non-root, répertoires scratch, transport et appels hôte/CRI doublés, backend de signature OpenSSL réel sur clés de test. Vérifier aussi les contrôles ciblés `teardown_worker.py`, `teardown_control_plane_preflight.py` et `prerequisites_sysctl.py`. Les doubles ne prouvent pas la libération effective des workloads, la forme réelle du patrimoine CRI/etcd sur AL2023 ARM64, DNF sur la VM, ou les recettes API/CNI/Argo.
+`ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" ansible-playbook -i ansible/tests/inventory.yml --syntax-check ansible/playbooks/site.yml` puis `python3 ansible/tests/rebuild_teardown.py` et `python3 ansible/tests/cluster_command.py` depuis l'archive patchée. `cluster_errors.py` vérifie qu'une panne de l'API, du CRI ou de sudo n'est jamais lue comme un état vide. `cluster_command.py` lance la vraie commande contre trois fausses VM : vrai bash, vrai chiffrement, Kubernetes et Ansible simulés. `rebuild_teardown.py` lance le vrai `site.yml` et le code exact : namespace réseau isolé, UID non-root, répertoires scratch, transport et appels hôte/CRI doublés, backend de signature OpenSSL réel sur clés de test. Vérifier aussi les contrôles ciblés `teardown_worker.py`, `teardown_control_plane_preflight.py` et `prerequisites_sysctl.py`. Les doubles ne prouvent pas la libération effective des workloads, la forme réelle du patrimoine CRI/etcd sur AL2023 ARM64, DNF sur la VM, ou les recettes API/CNI/Argo.

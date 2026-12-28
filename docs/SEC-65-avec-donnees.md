@@ -6,7 +6,7 @@
 
 - **Détruit** : tous les objets Kubernetes (etcd), donc les PV, PVC, Secrets et clés Sealed Secrets ; la PKI du cluster ; `/var/lib/kubelet`.
 - **Jamais touché** : `/mnt/efs`, les fichiers EFS et leurs access points. Les fichiers restent, mais plus aucun PV ne les désigne.
-- **Refus par défaut** : le playbook s'arrête s'il trouve un PV, un PVC ou une clé de contrôleur Sealed Secrets absent de l'accord du plan. Il n'affiche que des noms. Il ne voit ni les données hors PV (`hostPath`, `emptyDir`), ni la qualité d'une sauvegarde.
+- **Refus par défaut** : le playbook s'arrête s'il trouve un PV, un PVC ou une clé de contrôleur Sealed Secrets absent de l'accord du plan. Il n'affiche que des noms. Il ne voit ni les données hors PV (`hostPath`, `emptyDir`, NFS ou EFS monté sans PV), que la commande liste seulement, ni la qualité d'une sauvegarde.
 
 ## 1. Sauvegardes, avant de commencer
 

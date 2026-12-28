@@ -45,6 +45,8 @@ scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kub
 - `recette` ne détruit rien, mais crée puis supprime le namespace `sec65-test`. Elle rejoue `control-plane` et `worker`, et échoue si une tâche change quelque chose.
 - Sans terminal interactif, `--confirmer kube-securepods` remplace la question.
 - S'il existe un PV, un PVC ou une clé Sealed Secrets, la commande refuse : suivre le parcours [avec données](./docs/SEC-65-avec-donnees.md).
+- **Ce refus ne voit pas les données hors PV** : `emptyDir` est effacé, `hostPath` et les montages NFS ou EFS directs restent en place sans être sauvegardés. La commande liste ces volumes, hors `kube-system`, avant la confirmation. Elle ne voit pas ce qu'une application écrit ailleurs.
+- `controle` teste aussi, sans rien modifier, si `--remise-a-nu` serait refusée par rpm. Dans ce cas, reconstruire sans cette option.
 
 ### Si la commande s'arrête
 
@@ -54,7 +56,9 @@ Elle s'arrête au premier échec et ne relance jamais une action seule. Les jour
 | --- | --- |
 | `ARRÊT : …` (code 1) | Lire la cause affichée et la corriger. Si la reconstruction avait commencé : `reconstruire --reprendre`, avec le même commit et les mêmes options |
 | `RÉSULTAT INCONNU` (code 70) | La session a été coupée et l'étape a pu continuer. Attendre, lancer `controle --reprendre`, puis `reconstruire --reprendre` s'il l'accepte |
-| `état partiel`, `interrompu en cours d'action`, fenêtre passée ou VM redémarrée | Aucune reprise automatique. Ne rien effacer, suivre [arrêt et reprise](./docs/SEC-65-cutover.md#4-arrêt-réconciliation-et-reprise) |
+| `FENÊTRE PASSÉE OU VM REDÉMARRÉE` | Le démontage avait commencé. `reconstruire --reprendre` ouvre une nouvelle heure pour la même campagne, si l'état des VM le permet. Il demande une confirmation propre à ce cas : `kube-securepods:nouvelle-fenetre` |
+| `remise à nu interrompue` | `reconstruire --reprendre` la termine, dans la même liste de paquets et de fichiers |
+| `état partiel` ou `démontage interrompu en cours d'action` | Aucune reprise automatique. Ne rien effacer, suivre [arrêt et reprise](./docs/SEC-65-cutover.md#4-arrêt-réconciliation-et-reprise) |
 
 `--reprendre` ne démonte jamais un nœud déjà reconstruit.
 
