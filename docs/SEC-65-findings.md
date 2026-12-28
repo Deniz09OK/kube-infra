@@ -9,7 +9,7 @@ Choisir le parcours avant d'ouvrir ce document, qui ne décrit que les phases co
 | Aucune donnée à conserver (aujourd'hui) | [Sans données](SEC-65-cutover.md) | Aucune, et aucun retour arrière |
 | MySQL, Keycloak, Sealed Secrets, VictoriaMetrics ou EFS à conserver | [Avec données](SEC-65-avec-donnees.md) | Obligatoire et restaurée à blanc avant de commencer |
 
-Sur hôtes vierges, commencer directement aux [phases locales](#phases-locales-dans-les-sessions-ssm).
+`scripts/cluster.py` enchaîne ces phases, aussi sur des hôtes vierges ([README](../README.md#reconstruire-le-cluster)).
 
 ## Versions et préflight
 
@@ -25,7 +25,7 @@ Geler les écritures métier et la réconciliation automatique ; deux clusters n
 
 ## Phases locales dans les sessions SSM
 
-Ouvrir une session **interactive SSM Session Manager autorisée** par nœud, puis `sudo -iu ec2-user`. Pas de `SendCommand`, tunnel SSH ou nouvelle permission. Déposer par le circuit approuvé le checkout du SHA candidat et Ansible/`community.general` (voir `ansible/requirements.yml`). Prévoir le Python compatible avec le contrôleur Ansible et le Python système AL2023 avec `python3-dnf`. Sans `set -x`, callback de débogage ni conservation des temporaires Ansible. Une exécution à la fois sur un nœud, sans `--check`, `--skip-tags` ni `--start-at-task`. À la racine du checkout sur chaque VM :
+Ouvrir une session **interactive SSM Session Manager autorisée** par nœud, puis `sudo -iu ec2-user`. Pas de `SendCommand`, tunnel SSH ou nouvelle permission. L'étape `deposer` de la commande télécharge le SHA, compare tous ses fichiers au clone local et installe `ansible-core` dans un environnement Python 3.13 séparé, aux empreintes de `ansible/requirements.txt`. Le Python système AL2023 garde `python3-dnf`. Sans `set -x`, callback de débogage ni conservation des temporaires Ansible. Une exécution à la fois sur un nœud, sans `--check`, `--skip-tags` ni `--start-at-task`. Pour lancer une seule phase à la main, dans `/home/ec2-user/sec65/src` :
 
 ```bash
 export ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg"
@@ -33,51 +33,23 @@ export ANSIBLE_LOCAL_TEMP="$(mktemp -d /dev/shm/kube-sec65-ansible.XXXXXX)"
 # À créer ici : sinon un module exécuté en root le crée en root:0700 et join-token échoue (UNREACHABLE).
 export ANSIBLE_REMOTE_TEMP="$ANSIBLE_LOCAL_TEMP/remote"
 mkdir -m 0700 "$ANSIBLE_REMOTE_TEMP"
-ansible-playbook ansible/playbooks/site.yml --limit NOM_DU_NOEUD --tags prepare
+../venv-actif/bin/ansible-playbook ansible/playbooks/site.yml --limit NOM_DU_NOEUD --tags prepare
 ```
 
-- Faire `prepare` sur les trois VM vierges, ou avec les trois preuves du [démontage SEC-65](SEC-65-cutover.md#5-reconstruction-et-recette). La préparation refuse un OS/arch/utilisateur/IP inattendus ou des traces Kubernetes. Pas d'upgrade in-place, pas de swap actif ni modification fstab ; `ip_forward=1` doit déjà être effectif. Sur `kube-1`, lancer `--limit kube-1 --tags control-plane` : init uniquement sur état vierge, avec un jeton initial déjà expiré (phase kubeadm nécessaire pour RBAC et `cluster-info`). Après un init réussi ou une interruption au stade Calico/taint, cette même phase converge Calico et la politique de taint, sans reset ni nouveau `kubeadm init`. Des marqueurs locaux ou un nœud `Ready` seuls ne suffisent pas : il faut l'API prête, les objets de fin d'init, la génération observée du DaemonSet Calico et son pod CNI local `Ready`, aux images épinglées ; le taint final est relu. N'attendre ni les pods des workers ni les services du cluster entier à cette étape. Si l'init kubeadm lui-même est incomplet, arrêter et diagnostiquer ; ne pas effacer de marqueurs pour forcer un init.
-- Pour chaque worker vierge, vérifier sur le control plane que son nom/IP ne sont pas déjà utilisés. Préparer le transfert ci-dessous puis lancer `--limit kube-1 --tags join-token` **une fois par worker** ; cette phase vérifie la convergence sans réparer Calico ni modifier de taint. Elle télécharge le manifeste Calico épinglé et vérifie son empreinte pour comparer les init containers du template et du pod local ; si la source est indisponible ou divergente, aucun jeton n'est créé. Seulement après preuve, elle crée un jeton TTL 10 min, `/run/kube-sec65.token` root:root 0600. Lire séparément l'empreinte publique de la CA sur `kube-1` :
-
-```bash
-set -o pipefail
-sudo openssl x509 -in /etc/kubernetes/pki/ca.crt -noout -pubkey \
-  | openssl pkey -pubin -outform DER | openssl dgst -sha256 -r
-```
+- Faire `prepare` sur les trois VM vierges, ou avec les trois preuves du [démontage SEC-65](SEC-65-cutover.md#5-reconstruction-et-recette). La préparation refuse un OS/arch/utilisateur/IP inattendus ou des traces Kubernetes. Pas d'upgrade in-place, pas de swap actif ni modification fstab ; `ip_forward=1` doit déjà être effectif : la phase `enable-forwarding` le règle sur un hôte sans cluster. Sur `kube-1`, lancer `--limit kube-1 --tags control-plane` : init uniquement sur état vierge, avec un jeton initial déjà expiré (phase kubeadm nécessaire pour RBAC et `cluster-info`). Après un init réussi ou une interruption au stade Calico/taint, cette même phase converge Calico et la politique de taint, sans reset ni nouveau `kubeadm init`. Des marqueurs locaux ou un nœud `Ready` seuls ne suffisent pas : il faut l'API prête, les objets de fin d'init, la génération observée du DaemonSet Calico et son pod CNI local `Ready`, aux images épinglées ; le taint final est relu. N'attendre ni les pods des workers ni les services du cluster entier à cette étape. Si l'init kubeadm lui-même est incomplet, arrêter et diagnostiquer ; ne pas effacer de marqueurs pour forcer un init.
+- Pour chaque worker vierge, vérifier sur le control plane que son nom/IP ne sont pas déjà utilisés. Préparer le transfert ci-dessous puis lancer `--limit kube-1 --tags join-token` **une fois par worker** ; cette phase vérifie la convergence sans réparer Calico ni modifier de taint. Elle garde le manifeste Calico épinglé dans `/usr/local/share/kube-infra/calico.yaml`, vérifie son empreinte à chaque passage et ne le télécharge que s'il manque ou diffère. Il sert à comparer les init containers du template et du pod local ; si la source est indisponible ou divergente, aucun jeton n'est créé. Seulement après preuve, elle crée un jeton TTL 10 min, `/run/kube-sec65.token` root:root 0600. L'empreinte publique de la CA est lue séparément sur `kube-1`.
+- `control-plane` n'applique Calico que si `kubectl diff --server-side` montre un écart. Un second passage sans écart donne `changed=0` ; un conflit de propriété arrête la phase.
 
 ### Transfert du jeton sans clair dans SSM
 
-Utiliser un canal confidentiel approuvé ou les sessions SSM existantes avec **OpenSSL CMS**. Le jeton, la clé privée et les kubeconfigs ne doivent jamais être affichés, collés dans SSM/chat/historique, ni passés en variable d'environnement/argument. SSM ne transporte ici que le certificat public et l'enveloppe chiffrée. Les commandes de transfert s'exécutent dans des sous-shells root (`sudo -i`) ; sur chaque VM, `umask 077`, `mktemp -d /run/kube-sec65-transfer.XXXXXX`, puis `cd` dans le répertoire privé affiché.
+Utiliser un canal confidentiel approuvé ou les sessions SSM existantes avec **OpenSSL CMS**. Le jeton, la clé privée et les kubeconfigs ne doivent jamais être affichés, collés dans SSM/chat/historique, ni passés en variable d'environnement/argument. SSM ne transporte ici que le certificat public et l'enveloppe chiffrée. La commande le fait pour chaque worker, avec un jeton et une paire distincts :
 
-1. Sur le worker authentifié, créer la paire éphémère. Transférer **seulement** `worker.crt` (PEM public) à `kube-1`.
+1. `paire`, sur le worker : clé RSA éphémère dans un répertoire root `0700` de `/run`. Seul le certificat public sort.
+2. `join-token` puis `enveloppe`, sur `kube-1` : le jeton est chiffré en CMS (AES-256-GCM, OAEP) pour ce certificat, puis le fichier en clair est retiré, même en cas d'échec.
+3. `deposer_jeton`, sur le worker : déchiffrement sans écraser un fichier existant, dépôt en `root:root 600`, puis suppression de la clé éphémère.
+4. `worker` avec l'empreinte de la CA. kubeadm reçoit un fichier de configuration temporaire, pas le jeton en argument. Une fois validés le fichier ordinaire unique, root:root 0600 sous `/run`, sans lien, et son contenu, le nettoyage couvre aussi les échecs CA/RPM/CRI/TCP avant le join. Ne pas supprimer automatiquement un objet rejeté.
 
-   ```bash
-   openssl req -x509 -newkey rsa:3072 -noenc -sha256 -days 1 -subj /CN=sec65-join \
-     -keyout worker.key -out worker.crt
-   openssl x509 -in worker.crt -noout -sha256 -fingerprint
-   ```
-
-2. Sur `kube-1`, déposer le certificat dans son répertoire privé. Comparer son empreinte à celle affichée directement dans la session du worker ; arrêter si différente ou non vérifiée. Après génération du jeton, transférer **uniquement** `worker-envelope.pem` vers le répertoire privé du worker.
-
-   ```bash
-   openssl cms -encrypt -binary -aes-256-gcm -outform PEM -recip worker.crt \
-     -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
-     -in /run/kube-sec65.token -out worker-envelope.pem
-   ```
-
-3. Sur le worker, déchiffrer sans écraser un fichier existant ; attendre `root:root 600`. En cas d'erreur, ne pas lancer le join. Retirer le fichier du jeton sur `kube-1` après livraison, et les fichiers de transfert (dont la clé privée éphémère) après usage.
-
-   ```bash
-   test ! -e /run/kube-sec65.token &&
-     openssl cms -decrypt -binary -inform PEM -recip worker.crt -inkey worker.key \
-       -in worker-envelope.pem -out decrypted.token &&
-     mv -n -- decrypted.token /run/kube-sec65.token &&
-     test ! -e decrypted.token && stat -c '%U:%G %a' /run/kube-sec65.token
-   ```
-
-4. De retour en `ec2-user`, exécuter `ansible-playbook ansible/playbooks/site.yml --limit kube-2 --tags worker -e kube_discovery_ca_hash=sha256:EMPREINTE_PUBLIQUE_VERIFIEE`. Répéter avec un jeton et une enveloppe distincts pour `kube-3`. kubeadm reçoit un fichier de configuration temporaire, pas le jeton en argument. Une fois validés le fichier ordinaire unique, root:root 0600 sous `/run`, sans lien, et son contenu, le nettoyage couvre aussi les échecs CA/RPM/CRI/TCP avant le join. Ne pas supprimer automatiquement un objet rejeté.
-
-**Après interruption SSM** : confirmer que l'exécution précédente est terminée. Sans lire le contenu ni suivre de lien, inventorier le jeton `/run/kube-sec65.token`, les configs `/run/kube-sec65-join-*`, les temporaires Ansible de la session dans `/dev/shm` et les enveloppes/clés de transfert aux deux extrémités. Retirer seulement les fichiers et répertoires privés identifiés et autorisés ; traiter toute entrée rejetée, ambiguë ou liée hors du playbook. Faire expirer ou révoquer le jeton précédent par son ID (jamais sa valeur complète). Vérifier sur le control plane le nom et l'IP du worker. Ne délivrer un nouveau jeton que si le worker est vierge et le nom/IP libres ; avec un join achevé, vérifier l'état sans nouveau jeton. Avec état partiel/ambigu, arrêter sans reset, conserver journaux et données, diagnostiquer sous procédure approuvée. Redacter toute valeur sensible, en particulier dans les sorties kubeadm.
+**Après interruption SSM** : `--reprendre` retire les fichiers de transfert reconnus (root, sans lien, droits attendus), révoque les jetons restants et refuse une configuration `kube-sec65-join-*` oubliée. Dans ce dernier cas, confirmer que l'exécution précédente est terminée. Sans lire le contenu ni suivre de lien, inventorier le jeton `/run/kube-sec65.token`, les configs `/run/kube-sec65-join-*`, les temporaires Ansible de la session dans `/dev/shm` et les enveloppes/clés de transfert aux deux extrémités. Retirer seulement les fichiers et répertoires privés identifiés et autorisés ; traiter toute entrée rejetée, ambiguë ou liée hors du playbook. Faire expirer ou révoquer le jeton précédent par son ID (jamais sa valeur complète). Vérifier sur le control plane le nom et l'IP du worker. Ne délivrer un nouveau jeton que si le worker est vierge et le nom/IP libres ; avec un join achevé, vérifier l'état sans nouveau jeton. Avec état partiel/ambigu, arrêter sans reset, conserver journaux et données, diagnostiquer sous procédure approuvée. Redacter toute valeur sensible, en particulier dans les sorties kubeadm.
 
 **Promotion après les joins**, avant GitOps : contrôler trois nœuds `Ready` (`kubectl get nodes -o wide`) aux IP/versions prévues ; exiger `kubectl -n kube-system rollout status --timeout=180s` pour `daemonset/calico-node`, `deployment/calico-kube-controllers` et `deployment/coredns` (une commande par objet). Vérifier un pod `calico-node` v3.33.1 prêt par nœud, le contrôleur `quay.io/calico/calico:v3.33.1` disponible, les flux inter-nœuds, le DNS, les pulls, les cgroups et les volumes. Pas de promotion si l'un de ces contrôles échoue.
 
@@ -138,6 +110,8 @@ test -z "$(git status --porcelain)" &&
 
 ### Barrière avant la synchronisation manuelle
 
+`argocd_installer` et `argocd_synchroniser` font cette section sans intervention : Application épinglée au SHA, rendu du repo-server à ce SHA, préflight SSA de tous les objets, puis sync sans prune. Le candidat est ce rendu ; il était identique aux 106 `targetState` lors de la répétition du 28/12/2026, mais la commande ne refait pas cette comparaison. Le diff n'est donc pas relu par une personne : sur un cluster neuf, il n'y a rien à préserver. Sur un cluster **existant**, suivre les points ci-dessous.
+
 **Ne pas confondre les deux commandes.** `kubectl apply --server-side` n'a pas `--force-conflicts` par défaut. Au contraire, [Argo CD v3.6.7 avec `ServerSideApply=true`](https://argo-cd.readthedocs.io/en/release-3.6/user-guide/sync-options/#server-side-apply) force les conflits pendant le sync, même sans `argocd app sync --force`. Le garder pour les grosses CRD ; désactiver la migration client-side pour ne pas modifier la propriété des champs avant l'application SSA. Ni un diff Argo ni un dry-run *Argo* ne prouvent l'absence de conflits d'ownership.
 
 1. Confirmer Argo CD v3.6.7, geler les autres écritures sur les objets ciblés (y compris les autres Applications et opérations manuelles), vérifier projet, source unique `base`, dépôt, contexte/destination, SHA complet, absence d'auto-sync et d'opération en cours. Examiner le diff Argo après rafraîchissement et le rendu du repo-server au même SHA (`argocd app manifests kube-infra --revision "$candidate_sha" --source git`). Vérifier l'état désiré via [les ressources gérées de l'Application, `items[].targetState`](https://github.com/argoproj/argo-cd/blob/v3.6.7/server/application/application.proto) ; recouper le nombre et l'identité des objets avec le rendu. Tester **exactement** la cible soumise par Argo (namespace, labels/annotation de suivi, sans statut ni champs ou mutations serveur non soumis), pas le rendu local brut ni les objets live. Inspecter aussi les Secrets sans exposer leurs valeurs : pas d'Application/ApplicationSet, de hooks ni d'option qui change le mode d'application. Si impossible de déterminer l'intégralité des objets effectivement soumis : **NO-GO**.
@@ -194,6 +168,7 @@ ansible-inventory -i ansible/inventory/hosts.ini --graph
 ansible-playbook -i localhost, ansible/tests/offline.yml
 python3 ansible/tests/regression.py
 python3 ansible/tests/containerd_state.py
+python3 ansible/tests/cluster_command.py
 kubeadm config images list --kubernetes-version v1.37.4
 # Utiliser les binaires Kustomize et Helm de l'image Argo CD v3.6.7 dans le PATH.
 work=$(mktemp -d)

@@ -16,13 +16,56 @@ Repo GitOps **infra** du projet Epitech "KUBE — Sailing through the Clouds" (e
 
 - [kube-app](https://github.com/Deniz09OK/kube-app) — repo GitOps de l'application
 
+## Reconstruire le cluster
+
+Une commande, depuis un poste Linux ou WSL (macOS non essayé). Elle démonte le cluster existant, puis reconstruit les trois nœuds avec `ansible/playbooks/site.yml`, installe Argo CD au SHA du dépôt local et vérifie le résultat. Sur des VM sans cluster, elle passe directement à la reconstruction.
+
+**Elle détruit tout le contenu du cluster, sans sauvegarde.** Les VM, leurs disques et EFS sont conservés.
+
+### Prérequis
+
+- Python 3.9 ou plus, `git`, AWS CLI v2, `session-manager-plugin`. OpenSSL 3 pour la commande `kubeconfig`.
+- Une session AWS ouverte (`aws sso login`) avec le droit `ssm:StartSession` sur les trois VM. Rien d'autre : ni `SendCommand`, ni tunnel, ni SSH.
+- Un clone sans modification locale, placé sur un commit **déjà publié** sur GitHub : c'est ce commit qui est déployé.
+
+Le profil AWS, la région, les instances et les IP sont dans [hosts.ini](./ansible/inventory/hosts.ini). `AWS_PROFILE` remplace le profil.
+
+### Commandes
+
+```bash
+scripts/cluster.py controle        # lecture seule : état des VM et ce que ferait la reconstruction
+scripts/cluster.py reconstruire    # demande de taper le nom du cluster, puis fait tout
+scripts/cluster.py recette         # vérifie un cluster en service
+scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kube/kube-securepods.conf
+```
+
+- Commencer par `controle`. Prévoir au moins 90 min avant 21h00 (Paris), heure d'arrêt automatique des VM : la commande prévient en dessous.
+- Durée : environ 10 min d'après les étapes mesurées le 28/12/2026 (démontage 1 min 13, reconstruction 4 min 30, Argo CD 3 min 29). La commande complète ajoute des contrôles et n'a pas encore été chronométrée sur les VM.
+- `reconstruire --remise-a-nu` retire aussi les paquets, les images et la configuration entre le démontage et la reconstruction, pour repartir [presque d'une VM vierge](./docs/SEC-65-cutover.md#remise-à-nu).
+- `recette` ne détruit rien, mais crée puis supprime le namespace `sec65-test`. Elle rejoue `control-plane` et `worker`, et échoue si une tâche change quelque chose.
+- Sans terminal interactif, `--confirmer kube-securepods` remplace la question.
+- S'il existe un PV, un PVC ou une clé Sealed Secrets, la commande refuse : suivre le parcours [avec données](./docs/SEC-65-avec-donnees.md).
+
+### Si la commande s'arrête
+
+Elle s'arrête au premier échec et ne relance jamais une action seule. Les journaux sont dans `.cluster/journaux/` (hors Git).
+
+| Message | Que faire |
+| --- | --- |
+| `ARRÊT : …` (code 1) | Lire la cause affichée et la corriger. Si la reconstruction avait commencé : `reconstruire --reprendre`, avec le même commit et les mêmes options |
+| `RÉSULTAT INCONNU` (code 70) | La session a été coupée et l'étape a pu continuer. Attendre, lancer `controle --reprendre`, puis `reconstruire --reprendre` s'il l'accepte |
+| `état partiel`, `interrompu en cours d'action`, fenêtre passée ou VM redémarrée | Aucune reprise automatique. Ne rien effacer, suivre [arrêt et reprise](./docs/SEC-65-cutover.md#4-arrêt-réconciliation-et-reprise) |
+
+`--reprendre` ne démonte jamais un nœud déjà reconstruit.
+
+### Kubeconfig
+
+`scripts/cluster.py kubeconfig` crée un certificat nominatif valable 24 h. Il voyage chiffré dans la session SSM et n'est écrit que sur le poste, en `0600`, hors du dépôt. Le port 6443 est fermé depuis Internet : tant que l'équipe ne décide pas de l'ouvrir à une IP, ce fichier ne suffit pas depuis un poste. Utiliser alors `sudo kubectl --kubeconfig=/etc/kubernetes/admin.conf` dans une session SSM sur `kube-1`. Ne jamais copier `admin.conf`.
+
 ## Documentation
 
-Reconstruire le cluster (SEC-65), choisir **un** parcours :
-
-- [sans données](./docs/SEC-65-cutover.md) : rien à conserver, aucune sauvegarde ; situation actuelle et répétition de la soutenance ;
-- [avec données](./docs/SEC-65-avec-donnees.md) : sauvegardes prouvées avant de commencer.
-
-Phases communes (sessions SSM, init/join, bootstrap GitOps sans prune, restauration etcd) : [runbook SEC-65](./docs/SEC-65-findings.md).
+- [Parcours sans données](./docs/SEC-65-cutover.md) : ce que fait la commande, ses gardes, l'arrêt et la reprise.
+- [Parcours avec données](./docs/SEC-65-avec-donnees.md) : sauvegardes prouvées avant de commencer.
+- [Runbook SEC-65](./docs/SEC-65-findings.md) : versions, phases Ansible, Argo CD, certificat de l'API, restauration etcd.
 
 Voir [AGENT.md](./AGENT.md) pour le detail complet et [CONTRIBUTING.md](./CONTRIBUTING.md) pour la convention de commits.

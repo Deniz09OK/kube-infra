@@ -36,12 +36,14 @@ Une fois les restaurations prouvées, inscrire dans `sec65_old_lab` le nom exact
 ]
 ```
 
+Avec la commande : `scripts/cluster.py reconstruire --accepter-perte pv/pv-efs --accepter-perte pvc/app/mysql …`, un nom exact par option, à répéter avec `--reprendre`.
+
 L'accord fait partie du plan signé. Un objet créé ensuite n'est pas couvert : refus, puis nouveau plan. La valeur `authorization` reste celle du plan : elle rappelle que l'outil ne sauvegarde rien lui-même.
 
 ## 3. Démontage et reconstruction
 
 1. Geler les écritures et Argo CD, arrêter les workloads normalement et attendre le démontage des volumes sur les trois nœuds.
-2. Suivre les étapes 2 à 5 du [parcours sans données](SEC-65-cutover.md#2-cible-plan-et-preuves) avec ce plan. Lancer `verify-data-control-plane` d'abord, quelle que soit la version.
+2. Lancer `reconstruire` avec ces options. Elle suit les étapes 2 à 5 du [parcours sans données](SEC-65-cutover.md#2-cible-plan-et-preuves), `verify-data-control-plane` d'abord. **Elle installe aussi Argo CD et les applications de `base`** : si l'une d'elles écrit dans les données à restaurer, la retirer du commit déployé et la remettre après le point 3.
 3. Après la recette du cluster et **avant** de démarrer les applications : restaurer les clés Sealed Secrets avant leur contrôleur, recréer les PV sur les mêmes `volumeHandle`, puis restaurer les dumps si nécessaire.
 4. Vérifier en lecture (déchiffrement, comptes Keycloak, tables, métriques) avant de rouvrir les écritures.
 
