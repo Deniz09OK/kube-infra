@@ -41,7 +41,7 @@ scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kub
 ```
 
 - Commencer par `controle`. Prévoir au moins 90 min avant 21h00 (Paris), heure d'arrêt automatique des VM : la commande prévient en dessous.
-- Durée : environ 10 min d'après les étapes mesurées le 28/12/2026 (démontage 1 min 13, reconstruction 4 min 30, Argo CD 3 min 29). La commande complète ajoute des contrôles et n'a pas encore été chronométrée sur les VM.
+- Durée mesurée sur les VM : 14 min 08 s, ou 17 min 13 s avec `--remise-a-nu`. Ces mesures précèdent l'ajout de la phase EFS, qui passe deux fois sur chaque nœud.
 - `reconstruire --remise-a-nu` retire aussi les paquets, les images et la configuration entre le démontage et la reconstruction, pour repartir [presque d'une VM vierge](./docs/SEC-65-cutover.md#remise-à-nu).
 - `recette` ne détruit rien, mais crée puis supprime le namespace `sec65-test`. Elle rejoue `efs`, `control-plane` et `worker`, et échoue si une tâche change quelque chose.
 - Sans terminal interactif, `--confirmer kube-securepods` remplace la question.
