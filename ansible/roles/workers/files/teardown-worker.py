@@ -36,7 +36,7 @@ WORKER_ENTRIES = {
 # Liste fermée. Ce qui est commun aux deux versions (checkpoints, plugins, journaux 0666) reste hors de ce tableau.
 # 1.30.14 : ce qui a réellement passé lors de la bascule. 1.37.4 : relevé sur kube-1 et kube-2 reconstruits.
 # entries : chemins propres à la version ; files : noms connus seulement par leur forme ;
-# volatile : répertoire dont le kubelet retire lui-même le socket en s'arrêtant.
+# volatile : répertoire dont le kubelet peut retirer lui-même le socket en s'arrêtant (sources ; non observé).
 VERSIONS = {
     '1.30.14': {'etcd': '3.5.', 'entries': {}, 'files': 'pki/' + CERT, 'volatile': ()},
     '1.37.4': {

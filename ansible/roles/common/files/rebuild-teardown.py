@@ -43,7 +43,7 @@ KUBE_PKI = ('ca', 'apiserver', 'apiserver-kubelet-client', 'front-proxy-ca', 'fr
 PUB_PREFIX = bytes.fromhex('302a300506032b6570032100')  # SubjectPublicKeyInfo Ed25519.
 # Codes relevés sur v1.30.14 après « crictl stop -t 10 » : le controller-manager (PID 1) sort en 2 sur
 # SIGTERM, l'API dépasse 10 s de drainage. etcd, seul à porter un état, doit s'arrêter proprement.
-# v1.37.4 : même traitement de SIGTERM dans les sources, codes pas encore observés sur les VM.
+# v1.37.4 : mêmes codes relevés sur kube-1 (0, 2, 137, 0) avant le démontage réel.
 EXITS = {'kube-scheduler': (0, 143), 'kube-controller-manager': (0, 2, 143),
          'kube-apiserver': (0, 137, 143), 'etcd': (0,)}
 BEGIN = 'BEGIN'
@@ -204,7 +204,8 @@ def cp_files(host, worker, pod_paths):
 
 
 def stable(host, entries):
-    # A stopping 1.37 kubelet unlinks its pods API socket: only the ctime of that directory may move.
+    # The sources let a stopping 1.37 kubelet unlink its pods API socket (not seen on the VMs, where it stays):
+    # only the ctime of that directory may move.
     return [(path, ident[:3] if path in host.profile['volatile'] else ident) for path, ident in entries]
 
 

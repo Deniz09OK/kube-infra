@@ -8,7 +8,7 @@ Parcours valable pour un cluster en **v1.30.14** (premier passage) ou en **v1.37
 
 - Le responsable du lab accepte la perte de l'ancien cluster et ouvre une fenêtre UTC d'au plus une heure pour le démontage, les preuves et `prepare` sur les trois hôtes. Le pilote de coupure exécute **une seule action à la fois**. Un second opérateur recoupe la cible, la preuve du poste précédent et la frontière etcd. Le propriétaire applicatif valide l'arrêt des producteurs, le caractère jetable de Kubernetes et l'innocuité des évictions avant tout changement. Ne jamais arrondir la fenêtre ni changer l'horloge pour passer un refus.
 - Rattacher chaque IP privée à l'instance/session attendue. Recouper UUID DMI, boot, rôle, ancien nom/UID Node et IP interne dans l'ancienne API, support hôte de `/` (type et partition approuvés, pas uniquement le nom Linux) ; vérifier SSM dans les trois sessions locales. Qualifier les PV/PVC/access points/répertoires EFS, les EBS, les montages et alias dans les namespaces concernés et les consommateurs externes ; geler les écritures et empêcher la recréation de workloads. Maintenir le gel et le verrou d'exploitation jusqu'à la recette. Le playbook ne peut exclure un opérateur root concurrent ni un producteur externe.
-- **Premier prérequis : la libération native de `kube-2`** (obtenue lors de la bascule depuis la v1.30.14, pas encore répétée en v1.37.4). Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Commandes : [libération native](#libération-native-dun-nœud). Ne pas utiliser `--force`, `umount` forcé, purge CNI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
+- **Premier prérequis : la libération native de `kube-2`** (obtenue en réel depuis la v1.30.14, puis depuis la v1.37.4). Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Commandes : [libération native](#libération-native-dun-nœud). Ne pas utiliser `--force`, `umount` forcé, purge CNI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
 - Avant d'engager les workers, qualifier aussi la possibilité d'atteindre sur `kube-1` le profil attendu pour la version du plan ([tableau](#profils-de-version)) : quatre pods statiques kubeadm en réseau hôte, un conteneur actif par sandbox, etcd TLS local et empilé, data-dir `/var/lib/etcd` sur la partition racine autorisée, pas de répertoire WAL déplacé ni de membre externe. Aucune tolérance automatique pour des restes CRI, un profil d'unité systemd non attendu, des fichiers supplémentaires ou des liens/montages protégés. Consigner ce qui doit rester inchangé en fin de fenêtre.
 
 ### Libération native d'un nœud
@@ -32,7 +32,7 @@ Parcours valable pour un cluster en **v1.30.14** (premier passage) ou en **v1.37
 
    Jamais `rm -f`, `rmp -f`, `rm -a` ni `rmp -a`. Terminé quand `crictl pods -q`, `crictl ps -aq` et `/var/lib/kubelet/pods` sont vides.
 
-Sur `kube-1`, en dernier : même méthode, sans `drain` ; mettre `coredns` et `calico-kube-controllers` à 0. Il doit rester exactement les quatre pods statiques et leur conteneur actif.
+Sur `kube-1` : même méthode, sans `drain` ; mettre `coredns` et `calico-kube-controllers` à 0. Il doit rester exactement les quatre pods statiques et leur conteneur actif. En v1.37.4, le faire **avant** les contrôles de la section 3 : les réseaux et jetons montés des autres pods les font refuser (`mountinfo invalide`, `chemin mountinfo non canonique`). L'API et etcd restent en service ; seul le démontage de `kube-1` vient en dernier.
 
 ## 2. Cible, plan et preuves
 
@@ -70,7 +70,7 @@ Le hash canonique du plan lie chaque signature à la fenêtre, à la CA publique
 
 ## 3. Coupure : kube-2, kube-3, puis kube-1
 
-**D'abord, sur `kube-1`, prouver l'absence de données.** Obligatoire avant le premier worker d'un cluster v1.37.4 ; conseillé en v1.30.14, dont l'enchaînement reste inchangé. Lecture seule, aucun arrêt :
+**D'abord, sur `kube-1`, prouver l'absence de données.** Obligatoire avant le premier worker d'un cluster v1.37.4 ; conseillé en v1.30.14, dont l'enchaînement reste inchangé. Lecture seule, `kube-1` déjà libéré :
 
 ```bash
 ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags verify-data-control-plane -e @plan-sec65.json -e @recus-sec65.json
@@ -78,7 +78,7 @@ ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags verify-data-co
 
 Enregistrer le reçu sous le nom `kube-1-donnees`. Seuls des noms sont affichés, jamais une valeur. Pour les deux versions, `teardown-control-plane` refait ce contrôle juste avant l'arrêt.
 
-**Puis, toujours avant `kube-2`, contrôler la disposition de `kube-1` et la série d'etcd.** `teardown-control-plane` ne vérifie cette série qu'une fois les workers démontés : un écart découvert à ce moment serait trop tardif. Lecture seule, sans libérer `kube-1` :
+**Puis, toujours avant `kube-2`, contrôler la disposition de `kube-1` et la série d'etcd.** `teardown-control-plane` ne vérifie cette série qu'une fois les workers démontés : un écart découvert à ce moment serait trop tardif. Lecture seule, `kube-1` déjà libéré :
 
 ```bash
 ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags preflight-teardown-control-plane -e @plan-sec65.json
@@ -150,7 +150,7 @@ Puis reprendre à la section 1 avec un nouveau plan : nouveau `run_id`, nouvelle
 
 ## Profils de version
 
-v1.30.14 : profil corrigé pendant la bascule réelle, jusqu'à ce qu'elle passe. v1.37.4 : fichiers relevés sur `kube-1` et `kube-2` reconstruits ; **aucun démontage v1.37.4 n'a encore eu lieu sur les VM**, l'arrêt vient des sources.
+v1.30.14 : profil corrigé pendant la bascule réelle, jusqu'à ce qu'elle passe. v1.37.4 : fichiers relevés sur les trois nœuds reconstruits, codes d'arrêt relevés sur `kube-1` (scheduler 0, controller-manager 2, API 137, etcd 0), puis démontage réel des trois nœuds réussi le 28/12/2026.
 
 | Point | v1.30.14 | v1.37.4 | Traitement |
 | --- | --- | --- | --- |
@@ -158,7 +158,7 @@ v1.30.14 : profil corrigé pendant la bascule réelle, jusqu'à ce qu'elle passe
 | Manifests et PKI | 4 manifests, mêmes noms | Identiques | Liste commune |
 | etcd | 3.5.15, options `--experimental-*` | 3.7.0, `--feature-gates` | Mêmes fichiers et même JSON `etcdctl` ; série vérifiée |
 | `/var/lib/kubelet` | Liste commune, avec `checkpoints` et `plugins` | En plus : `image_manager/`, `allocated_pods_state`, `actuated_pods_state`, `dra_manager_state`, `pods-api/` | Liste fermée ; `dra_health_state` (écrit seulement avec un pilote DRA, absent des VM) est refusé |
-| Arrêt du kubelet | — | Supprime le socket `pods-api` | Seule la date de ce répertoire peut changer |
+| Arrêt du kubelet | — | Laisse le socket `pods-api` en place sur les VM ; les sources permettent son retrait | Les deux cas sont acceptés ; seule la date de ce répertoire peut changer |
 | Pods statiques | UID de 32 hexadécimaux | Identique, autre algorithme | Même contrôle : dossier `plugins` et tous les journaux de terminaison en mode 0666 acceptés, aucun autre fichier |
 | `/var/lib/cni/networks` | Laissé vide par Calico | Identique | Retiré s'il est vide ; un bail restant entraîne un refus |
 | `/var/lib/cni/results`, `/etc/cni/net.d` | Hors périmètre | Présents (caches `cni-loopback-*` et `k8s-pod-network-*`, configuration Calico) | Jamais touchés |
