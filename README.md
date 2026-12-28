@@ -56,7 +56,13 @@ scripts/cluster.py kubeconfig      # accès admin personnel de 24 h, dans ~/.kub
 Pour reproduire la connexion depuis un autre poste, sans clé SSH :
 
 1. Installer les [prérequis](#prérequis) et cloner ce dépôt.
-2. Créer le profil AWS avec son propre compte : `aws configure sso --profile kubequest2`, région `eu-central-1`. Puis `aws sso login --profile kubequest2`.
+2. Créer le profil AWS avec son propre compte : `aws configure sso --profile kubequest2`. Répondre :
+   - adresse du portail SSO (`SSO start URL`) : voir le Step 3 du [guide d'équipe](https://epitechmsc2027.atlassian.net/wiki/spaces/KUBE/pages/190808065/Guide+VM+AWS+KubeQuest) ;
+   - région SSO (`SSO region`) : `eu-west-3` ;
+   - compte `kubequest2`, rôle `kubequest2-student` ;
+   - région des VM (`Default client Region`) : `eu-central-1`.
+
+   Garder le nom de profil `kubequest2`, celui de `hosts.ini`. Ensuite, à chaque session expirée : `aws sso login --profile kubequest2`.
 3. Tester l'accès à une VM (identifiants dans [hosts.ini](./ansible/inventory/hosts.ini)), puis quitter avec `exit` :
    `aws ssm start-session --profile kubequest2 --region eu-central-1 --target i-0a7fdfcf2f4f55a8f`
 4. Lancer `scripts/cluster.py ping`. Résultat attendu : `ANSIBLE : 3 pong sur 3`.
