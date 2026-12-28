@@ -51,7 +51,7 @@ Le commit doit être publié sur `Deniz09OK/kube-infra`. Une branche suffit.
 
 **À lire avant.** Chaque étape a déjà servi sur les VM, et l'enchaînement passe contre les fausses VM des tests, mais **il n'a jamais été joué tel quel sur le vrai cluster**. Le seul changement de SHA fait sans reconstruire, le 28/12/2026, portait sur un rendu identique : 106 objets inchangés. Premier essai : à deux, hors démonstration, après lecture de la [barrière avant synchronisation](SEC-65-findings.md#barrière-avant-la-synchronisation-manuelle).
 
-Conditions : aucune reconstruction interrompue, aucune modification manuelle en cours sur le cluster, et mot de passe initial d'Argo CD encore valide ([pourquoi](exploitation.md#mot-de-passe-dargo-cd)).
+Conditions : entre le commit déployé et le nouveau, rien ne change dans `ansible/` ni `scripts/`, sauf un changement d'EFS déjà appliqué par la phase `efs` seule (sinon voie 1, car `recette` rejoue des phases Ansible et peut modifier le cluster), aucune reconstruction interrompue, aucune modification manuelle en cours sur le cluster, et mot de passe initial d'Argo CD encore valide ([pourquoi](exploitation.md#mot-de-passe-dargo-cd)).
 
 1. Comparer les rendus de l'ancien et du nouveau commit, comme ci-dessus. Faire relire la différence. La commande de l'étape 4 ne la montre pas.
 2. [Déposer le commit sur les trois VM](ansible.md#déposer-un-commit-sur-les-trois-vm) et noter le SHA affiché.
@@ -78,11 +78,11 @@ Conditions : aucune reconstruction interrompue, aucune modification manuelle en 
 
 **Si le test préalable refuse** (`NO-GO`), rien n'a été synchronisé, sauf les namespaces et les CRD nouveaux, déjà créés. Corriger la cause. Ne jamais ajouter `--force-conflicts`.
 
-**Pour revenir en arrière** : annuler le changement par un nouveau commit (`git revert`), le publier et déployer ce nouveau SHA. Ne jamais réépingler un ancien SHA : certains contiennent des Applications avec suppression automatique ([détail](SEC-65-findings.md#arrêt-et-retour-arrière)).
+**Pour revenir en arrière** : annuler le changement par un nouveau commit (`git revert`), le publier et déployer ce nouveau SHA. Si le changement avait ajouté des objets, cela ne suffit pas : ils restent dans le cluster et l'étape 4 échoue ([retirer un composant](#ajouter-un-composant-dans-base)). Ne jamais réépingler un ancien SHA : certains contiennent des Applications avec suppression automatique ([détail](SEC-65-findings.md#arrêt-et-retour-arrière)).
 
 ## Suivre `main` après la fusion
 
-Fusionner la PR ne change rien sur le cluster : il reste sur le commit épinglé. Ne pas supprimer la branche avant d'avoir déployé un commit de `main`, car Argo CD doit pouvoir relire le commit épinglé.
+Fusionner la PR ne change rien sur le cluster : il reste sur le commit épinglé. Ne pas supprimer la branche avant d'avoir déployé un commit de `main`, car Argo CD doit pouvoir relire le commit épinglé. Préférer un « merge commit » : le commit épinglé entre alors dans l'historique de `main`. Avec « squash » ou « rebase », il n'y entre pas, et seule la branche garantit qu'il reste lisible.
 
 **Avec le code actuel.** Se placer sur `main` à jour, puis suivre une des deux voies ci-dessus. Le cluster est alors épinglé au dernier commit de `main`, à refaire à chaque changement.
 
@@ -111,7 +111,7 @@ Modifier seulement l'Application ferait échouer `recette`. Décider aussi si `p
 - **Aucun secret dans Git.** Sealed Secrets, l'outil prévu pour cela, n'est pas installé.
 - Dès qu'un composant crée un volume (PV ou PVC), `reconstruire` refuse de détruire le cluster sans accord explicite : [parcours avec données](SEC-65-avec-donnees.md).
 
-**Retirer un composant.** Enlever sa ligne ne suffit pas : sans `prune`, ses objets restent et l'Application ne redevient pas `Synced`, donc l'étape 4 échoue. Aujourd'hui, seule une reconstruction donne un cluster sans ce composant.
+**Retirer un composant.** Enlever sa ligne ne suffit pas : sans `prune`, ses objets restent et l'Application ne redevient pas `Synced`, donc l'étape 4 échoue. Aujourd'hui, seule une reconstruction donne un cluster sans ce composant. Pour whoami ou Headlamp, retirer aussi leur contrôle dans [cluster-noeud.sh](../scripts/cluster-noeud.sh) (`recette_hote`, `recette_cluster`), sinon `recette` échoue.
 
 ## État de kube-app
 

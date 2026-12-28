@@ -42,7 +42,7 @@ Le lab n'a pas de LoadBalancer cloud : la seule IP publique stable est celle de 
 
 ## Dashboard
 
-Le dashboard est actif mais **non expose** : pas d'IngressRoute, et l'entrypoint `traefik` est absent du Service. Pour y acceder :
+Le dashboard est actif mais **non expose** : pas d'IngressRoute, et l'entrypoint `traefik` est absent du Service. La commande ci-dessous n'ecoute que sur la machine ou elle est lancee ; sur `kube-1`, elle ne rend pas le dashboard accessible depuis un poste ([acces reels](../../docs/exploitation.md#accès-depuis-lextérieur)) :
 
 ```bash
 kubectl -n traefik port-forward deploy/traefik 8080:8080

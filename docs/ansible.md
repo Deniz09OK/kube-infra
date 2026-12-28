@@ -244,7 +244,7 @@ Tests qui contiennent ces valeurs : `cluster_vm.py`, `cluster_command.py`, `efs_
 1. Modifier `efs_file_system_id` ou `efs_mount_point` dans [group_vars](../ansible/inventory/group_vars/k8s_cluster.yml).
 2. Reporter la valeur dans [efs_role.py](../ansible/tests/efs_role.py). Pour le dossier de montage, changer aussi la fonction `recette_hote` de [cluster-noeud.sh](../scripts/cluster-noeud.sh).
 3. Sur les VM actuelles, le rôle **refusera** : il ne remplace jamais un montage existant. L'ancien montage et sa ligne `/etc/fstab` sont à retirer à la main sur chaque VM, après avoir vérifié que rien ne l'utilise et que les données sont sauvegardées. Aucune procédure testée n'existe : le faire à deux.
-4. [Jouer la phase `efs` seule](#jouer-la-phase-efs-seule), jusqu'à `changed=0` sur les trois VM.
+4. [Jouer la phase `efs` seule](#jouer-la-phase-efs-seule), jusqu'à `changed=0` sur les trois VM. Puis [déployer ce commit](gitops.md#déployer-un-changement) : `recette` échoue tant qu'Argo CD est épinglé à l'ancien.
 
 Le security group et les droits AWS du nouvel EFS ne sont pas gérés par ce dépôt.
 
