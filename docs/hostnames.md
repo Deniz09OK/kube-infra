@@ -21,6 +21,8 @@ Ces noms sont de vrais noms DNS publics : Let's Encrypt peut donc emettre des ce
 - `<service>` : **un seul label DNS**, en minuscules, sans point (`grafana`, pas `grafana.monitoring`).
 - Le suffixe `<IP kube-1>.sslip.io` n'est ecrit qu'a un seul endroit : `data.suffix` dans [base/cluster-domain.yaml](../base/cluster-domain.yaml).
 
+**Seul whoami a un Ingress aujourd'hui.** Les autres noms sont reserves : le service n'est pas encore expose, ou pas encore installe ([etat reel](../README.md#état-réel)).
+
 | Service | Hostname | Ticket |
 |---|---|---|
 | whoami (service de test HTTPS) | `whoami.63.188.247.207.sslip.io` | SEC-21 |
@@ -32,7 +34,7 @@ Ces noms sont de vrais noms DNS publics : Let's Encrypt peut donc emettre des ce
 | Registre d'images | `registry.63.188.247.207.sslip.io` | |
 | Application (repo kube-app) | `app.63.188.247.207.sslip.io` | |
 
-Le dashboard Traefik et VictoriaMetrics ne sont pas exposes. On y accede par `port-forward`, ou par Grafana pour les metriques.
+Le dashboard Traefik n'est pas expose, et VictoriaMetrics ne le sera pas non plus. L'acces prevu est `port-forward`, ou Grafana pour les metriques. Aujourd'hui, `port-forward` ne marche pas depuis un poste ([acces reels](exploitation.md#accès-depuis-lextérieur)).
 
 ## Ecrire un Ingress dans `base/`
 
@@ -79,7 +81,7 @@ Le repo **kube-app** est une autre Application ArgoCD (chart Helm) et ne passe p
 1. Modifier `data.suffix` dans `base/cluster-domain.yaml` (par exemple `63.188.247.207.nip.io`, qui suit le meme format).
 2. Mettre a jour le host dans les values de kube-app.
 3. Si l'IP elle-meme change : mettre a jour `kube_api_public_san` dans `ansible/inventory/group_vars/k8s_cluster.yml`, puis [reemettre le certificat de l'API](SEC-65-findings.md#réémettre-le-certificat-de-lapi-si-son-san-change).
-4. Merger : ArgoCD regenere tous les Ingress. cert-manager demandera de nouveaux certificats pour les nouveaux noms.
+4. Merger, puis [deployer le nouveau commit](gitops.md#déployer-un-changement) : une fusion seule ne change rien sur le cluster. ArgoCD regenere alors tous les Ingress. Une fois installe, cert-manager demandera de nouveaux certificats pour les nouveaux noms.
 
 Attention : les certificats Let's Encrypt sont lies aux noms. Changer de suffixe trop souvent peut atteindre les limites de debit de Let's Encrypt.
 
@@ -89,9 +91,9 @@ Attention : les certificats Let's Encrypt sont lies aux noms. Changer de suffixe
 # Resolution DNS depuis l'exterieur
 nslookup whoami.63.188.247.207.sslip.io        # -> 63.188.247.207
 
-# Hosts rendus avec l'image Argo CD SEC-65 et la version Kubernetes cible
-docker run --rm -v "$PWD:/work" -w /work --entrypoint kustomize \
-  quay.io/argoproj/argocd:v3.6.7 build --enable-helm --helm-kube-version 1.37.4 base | grep -E "host:|sslip"
+# Hosts rendus avec l'image Argo CD SEC-65 et la version Kubernetes cible (depot en lecture seule, copie dans le conteneur)
+docker run --rm -v "$PWD:/work:ro" --entrypoint sh quay.io/argoproj/argocd:v3.6.7 -c \
+  'cp -r /work/base /tmp/base && kustomize build --enable-helm --helm-kube-version 1.37.4 /tmp/base' | grep -E "host:|sslip"
 
 # Routage par Traefik : un Ingress avec ce host repond (le service sinon : 404 de Traefik)
 curl -i http://whoami.63.188.247.207.sslip.io

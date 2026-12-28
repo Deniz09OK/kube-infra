@@ -1,5 +1,7 @@
 # SEC-65 — Reconstruction sans données à conserver, sur les mêmes VM
 
+> **Référence avancée.** À lire quand `reconstruire` s'arrête sur `état partiel` ou `démontage interrompu`, avant de modifier le code de démontage, ou pour comprendre ses contrôles. Pour une reconstruction normale, le [README](../README.md#reconstruire-le-cluster) suffit.
+
 Parcours valable pour un cluster en **v1.30.14** (premier passage) ou en **v1.37.4** créé par ce `site.yml` (répétition). Une donnée à garder : [parcours avec données](SEC-65-avec-donnees.md).
 
 **`scripts/cluster.py reconstruire` enchaîne toutes les étapes de ce document** ([README](../README.md#reconstruire-le-cluster)). Il explique ce qu'elle fait, ce qu'elle refuse et comment reprendre. La commande ne remplace pas l'accord du responsable du lab, ni la vérification des consommateurs externes et du caractère jetable des données (section 1).

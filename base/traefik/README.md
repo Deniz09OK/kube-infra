@@ -53,11 +53,11 @@ kubectl -n traefik port-forward deploy/traefik 8080:8080
 
 Le rendu de `helmCharts` exige `kustomize.buildOptions: --enable-helm` dans `argocd-cm` (voir `base/argocd/patch-argocd-cm.yaml`).
 
-- **Nouveau cluster** : le bootstrap `kubectl apply -k base/argocd --server-side` inclut deja l'option.
-- **Cluster existant** : il faut appliquer l'option **une fois a la main**. Sinon ArgoCD ne peut plus generer les manifests de `kube-infra`, et donc pas non plus le patch qui l'active :
+- **Nouveau cluster** : `scripts/cluster.py reconstruire` installe `base/argocd`, qui inclut deja l'option.
+- **Cluster existant** : il faut appliquer l'option **une fois a la main**, avec le nom de gestionnaire d'Argo CD (`argocd-controller`, sinon conflit : voir le [runbook](../../docs/SEC-65-findings.md#bootstrap-gitops-sans-prune)). Sinon ArgoCD ne peut plus generer les manifests de `kube-infra`, et donc pas non plus le patch qui l'active :
 
   ```bash
-  kubectl apply -k base/argocd --server-side
+  kubectl apply --server-side --field-manager=argocd-controller -k base/argocd
   ```
 
 ## Verification (criteres d'acceptation)
@@ -71,6 +71,6 @@ curl -i http://<IP publique kube-1>        # 404 page not found (repondu par Tra
 Rendu local avec les binaires de l'image Argo CD SEC-65 ; `base/traefik` seul ne fait pas les remplacements de `base` :
 
 ```bash
-docker run --rm -v "$PWD:/work" -w /work --entrypoint kustomize \
-  quay.io/argoproj/argocd:v3.6.7 build --enable-helm --helm-kube-version 1.37.4 base/traefik
+docker run --rm -v "$PWD:/work:ro" --entrypoint sh quay.io/argoproj/argocd:v3.6.7 -c \
+  'cp -r /work/base /tmp/base && kustomize build --enable-helm --helm-kube-version 1.37.4 /tmp/base/traefik'
 ```

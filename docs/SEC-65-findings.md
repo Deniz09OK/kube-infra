@@ -1,5 +1,7 @@
 # SEC-65 — Reconstruction et reprise
 
+> **Référence avancée.** À lire pour lancer une phase Ansible à la main, réémettre le certificat de l'API, synchroniser Argo CD sur un cluster existant ou restaurer etcd. Pour le reste, commencer par [l'architecture](architecture.md), [Ansible](ansible.md) ou [l'exploitation](exploitation.md).
+
 Ce runbook n'autorise ni destruction, ni publication, ni changement IAM/SG. Confirmer fenêtre, inventaire et cible avant toute exécution. Les procédures sur AWS/Kubernetes ci-dessous n'ont pas été exécutées lors de la validation locale.
 
 Choisir le parcours avant d'ouvrir ce document, qui ne décrit que les phases communes :
@@ -36,7 +38,7 @@ mkdir -m 0700 "$ANSIBLE_REMOTE_TEMP"
 ../venv-actif/bin/ansible-playbook ansible/playbooks/site.yml --limit NOM_DU_NOEUD --tags prepare
 ```
 
-- `efs` monte EFS ou vérifie son montage, avec ou sans cluster sur l'hôte et sans plan de campagne ([README](../README.md#stockage-efs)). C'est la seule phase qui écrit dans `/etc/fstab`.
+- `efs` monte EFS ou vérifie son montage, avec ou sans cluster sur l'hôte et sans plan de campagne ([détail](ansible.md#stockage-efs)). C'est la seule phase qui écrit dans `/etc/fstab`.
 - Faire `prepare` sur les trois VM vierges, ou avec les trois preuves du [démontage SEC-65](SEC-65-cutover.md#5-reconstruction-et-recette). La préparation refuse un OS/arch/utilisateur/IP inattendus ou des traces Kubernetes. Pas d'upgrade in-place, pas de swap actif ni modification fstab ; `ip_forward=1` doit déjà être effectif : la phase `enable-forwarding` le règle sur un hôte sans cluster. Sur `kube-1`, lancer `--limit kube-1 --tags control-plane` : init uniquement sur état vierge, avec un jeton initial déjà expiré (phase kubeadm nécessaire pour RBAC et `cluster-info`). Après un init réussi ou une interruption au stade Calico/taint, cette même phase converge Calico et la politique de taint, sans reset ni nouveau `kubeadm init`. Des marqueurs locaux ou un nœud `Ready` seuls ne suffisent pas : il faut l'API prête, les objets de fin d'init, la génération observée du DaemonSet Calico et son pod CNI local `Ready`, aux images épinglées ; le taint final est relu. N'attendre ni les pods des workers ni les services du cluster entier à cette étape. Si l'init kubeadm lui-même est incomplet, arrêter et diagnostiquer ; ne pas effacer de marqueurs pour forcer un init.
 - Pour chaque worker vierge, vérifier sur le control plane que son nom/IP ne sont pas déjà utilisés. Préparer le transfert ci-dessous puis lancer `--limit kube-1 --tags join-token` **une fois par worker** ; cette phase vérifie la convergence sans réparer Calico ni modifier de taint. Elle garde le manifeste Calico épinglé dans `/usr/local/share/kube-infra/calico.yaml`, vérifie son empreinte à chaque passage et ne le télécharge que s'il manque ou diffère. Il sert à comparer les init containers du template et du pod local ; si la source est indisponible ou divergente, aucun jeton n'est créé. Seulement après preuve, elle crée un jeton TTL 10 min, `/run/kube-sec65.token` root:root 0600. L'empreinte publique de la CA est lue séparément sur `kube-1`.
 - `control-plane` n'applique Calico que si `kubectl diff --server-side` montre un écart. Un second passage sans écart donne `changed=0` ; un conflit de propriété arrête la phase.
