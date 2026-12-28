@@ -4,6 +4,7 @@
 from hashlib import sha256
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import stat
@@ -64,6 +65,41 @@ def modern_kubelet(root):
         write(base / name, 'state')
     # A socket node is enough here: nothing connects to it, and bind() would exceed sun_path.
     os.mknod(base / 'pods-api/pods-api.sock', 0o600 | stat.S_IFSOCK)
+
+
+def records(node):
+    """Relevé d'une VM en 1.37.4 (type mode uid liens chemin) : {chemin: (type, mode)}, parents d'abord."""
+    tree, base = {}, None
+    for line in (ANSIBLE / f'tests/releves/kubelet-1.37.4-{node}.txt').read_text().splitlines()[2:]:
+        if line.startswith('## '):
+            base = {'cni': '', 'etcd': 'var/lib/etcd'}.get(line.split()[1], line.split()[1].strip('/'))
+            continue
+        kind, mode, uid, links, *name = line.split(' ', 4)
+        assert uid == '0' and (kind == 'd' or links == '1'), line
+        tree['/'.join(part.strip('/') for part in (base, *name) if part)] = kind, int(mode, 8)
+    return tree
+
+
+def lay_records(root, node, released):
+    """Rebuild the recorded tree; `released`: once the kubelet has removed every pod but the static ones."""
+    for path in ('var/lib/kubelet', 'var/lib/cni', 'etc/kubernetes'):
+        shutil.rmtree(root / path, ignore_errors=True)
+    tree = {path: entry for path, entry in records(node).items()
+            if not (released and re.match(r'var/lib/kubelet/pods/[0-9a-f]{8}-', path))}
+    pem = next(path for path in tree if re.search(r'/kubelet-client-\d', path))
+    for path, (kind, mode) in tree.items():
+        target = root / path
+        if kind == 'd':
+            target.mkdir(parents=True, exist_ok=True)
+        elif kind == 'f' and not target.exists():
+            write(target, 'sentinel')
+        elif kind == 's':
+            os.mknod(target, stat.S_IFSOCK | 0o600)
+        elif kind == 'l':
+            target.symlink_to('/' + pem)
+            continue
+        target.chmod(mode)
+    return tree
 
 
 class Fixture:
@@ -208,6 +244,37 @@ class Cases(unittest.TestCase):
             f.plan['cluster_version'] = '1.37.4'
             f.execute()
         self.assertNotIn(CLEAN, f.calls)
+
+    def test_records_of_a_real_1_37_4_worker(self):
+        def recorded(released=True):
+            f = self.make()
+            f.plan['cluster_version'], f.binary = '1.37.4', 'v1.37.4'
+            return f, lay_records(f.base, 'kube-2', released)
+
+        f, tree = recorded()
+        self.assertTrue(f.execute())
+        self.assertFalse(f.execute('verify-teardown-worker'))
+        kept = [path for path, (kind, _) in tree.items() if kind == 'f' and '/cni/' in path]
+        self.assertEqual(len(kept), 12)
+        for path in kept:
+            self.assertEqual((f.base / path).read_text(), 'sentinel')
+        # Same host before its pods are released: refused, nothing changed.
+        f, tree = recorded(released=False)
+        with self.assertRaisesRegex(ValueError, 'résidu non attribué : /var/lib/kubelet/pods/1abc795d-'):
+            f.execute()
+        self.assertNotIn(CLEAN, f.calls)
+        self.assertTrue(all(os.path.lexists(f.base / path) for path in tree))
+        # 0666 is only for termination logs, never for another recorded file.
+        for path in ('config.yaml', 'dra_manager_state', 'allocated_pods_state'):
+            f, _ = recorded()
+            (f.base / 'var/lib/kubelet' / path).chmod(0o666)
+            with self.subTest(path=path), self.assertRaisesRegex(ValueError, 'type / propriétaire'):
+                f.execute()
+        # The older profile does not adopt this host.
+        f, _ = recorded()
+        f.plan['cluster_version'], f.binary = '1.30.14', 'v1.30.14'
+        with self.assertRaisesRegex(ValueError, 'résidu non attribué'):
+            f.execute()
 
     def test_mount_protected_unknown_and_same_device_alias(self):
         for target in ('/var/lib/kubelet/pods/mount', '/etc/kubernetes/pki', '/var/lib/etcd'):

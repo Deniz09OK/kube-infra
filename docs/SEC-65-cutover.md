@@ -129,6 +129,8 @@ v1.30.14 : profil corrigé pendant la bascule réelle, jusqu'à ce qu'elle passe
 | `/var/lib/cni/results`, `/etc/cni/net.d` | Hors périmètre | Présents (caches `cni-loopback-*` et `k8s-pod-network-*`, configuration Calico) | Jamais touchés |
 | Fichiers des autres pods | — | `pods/<uid>/…` tant que le pod existe | Refus : le nœud n'est pas libéré |
 
+Les relevés v1.37.4 utilisés par les tests sont dans `ansible/tests/releves/`.
+
 ## Preuves hors lab reproductibles
 
 `ANSIBLE_CONFIG="$PWD/ansible/ansible.cfg" ansible-playbook -i ansible/tests/inventory.yml --syntax-check ansible/playbooks/site.yml` puis `python3 ansible/tests/rebuild_teardown.py` depuis l'archive patchée. Cette fixture lance le vrai `site.yml` et le code exact : namespace réseau isolé, UID non-root, répertoires scratch, transport et appels hôte/CRI doublés, backend de signature OpenSSL réel sur clés de test. Vérifier aussi les contrôles ciblés `teardown_worker.py`, `teardown_control_plane_preflight.py` et `prerequisites_sysctl.py`. Les doubles ne prouvent pas la libération effective des workloads, la forme réelle du patrimoine CRI/etcd sur AL2023 ARM64, DNF sur la VM, ou les recettes API/CNI/Argo.

@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import shutil
 import signal
@@ -85,6 +86,9 @@ def make_cp(root, case, control, plan):
         CP['write'](root / f'var/lib/kubelet/pods/{"4" * 32}/containers/etcd/inconnu', '')
     if modern:
         WORKER['modern_kubelet'](root)
+    if case.startswith('records'):
+        (root / 'var/lib/etcd/member/wal/1.tmp').unlink()  # Le relevé porte 0.tmp.
+        WORKER['lay_records'](root, 'kube-1', case != 'records-busy')
     place_key(root, control, plan, 'kube-1')
 
 
@@ -103,7 +107,6 @@ def rejoin(root):
 
 
 def proof(output):
-    import re
     matches = re.findall(r'SEC65_RECEIPT:[A-Za-z0-9+/=]+', output)
     assert len(matches) == 1, output
     return matches[0].split(':')[1]
@@ -126,6 +129,12 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
     keys = [str(n) * 64 for n in range(1, 9)]
     pod_ids, container_ids = dict(zip(names, keys[:4])), dict(zip(names, keys[4:]))
     pod_uids = {n: ident[:32] for n, ident in pod_ids.items()}
+    logs = dict.fromkeys(names, '113355aa')
+    if case.startswith('records') and cp_action:  # Real UIDs and termination logs of the static pods.
+        found = re.findall(r'^var/lib/kubelet/pods/([0-9a-f]{32})/containers/([^/]+)/([0-9a-f]{8})$',
+                           '\n'.join(WORKER['records'](node)), re.M)
+        assert sorted(n for _, n, _ in found) == sorted(names)
+        pod_uids, logs = {n: uid for uid, n, _ in found}, {n: log for _, n, log in found}
     events = root / 'fixture-actions'
     phase = root / 'etc/systemd/system/kubelet.service'
     version = f'v{plan.get("cluster_version")}'
@@ -240,7 +249,7 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                                    {'kube-controller-manager': 2, 'kube-apiserver': 137}.get(n, 0),
                                    'labels': {'io.kubernetes.pod.uid': pod_uids[n]}, 'mounts': [
                                        {'containerPath': '/dev/termination-log',
-                                        'hostPath': f'/var/lib/kubelet/pods/{pod_uids[n]}/containers/{n}/113355aa'}]},
+                                        'hostPath': f'/var/lib/kubelet/pods/{pod_uids[n]}/containers/{n}/{logs[n]}'}]},
                         'info': {'pid': 412 if n == 'etcd' else 425}}
             elif op[:2] == ('exec', container_ids['etcd']):
                 assert op[2:-2] == ns['ETCDCTL'], op
@@ -341,6 +350,7 @@ def exercise():
                 assert (root / path).read_text() == 'sentinel', (case, path)
             return got.stdout
 
+        recorded(temp, run)
         roots = {}
         for node in ('kube-2', 'kube-3'):
             root = temp / node
@@ -405,6 +415,38 @@ def exercise():
         assert not (root / JOURNAL).exists() and (root / 'var/lib/etcd/member/snap/db').is_file()
 
         replay(temp, run, plan, first)
+
+
+def recorded(temp, run):
+    """Trees recorded on kube-1 and kube-2 once rebuilt in 1.37.4, through the real tags."""
+    control = temp / 'recorded'
+    control.mkdir()
+    plan = make_plan(control, '1.37.4', 3)
+    worker = control / 'kube-2'
+    worker.mkdir()
+    WORKER['Fixture'](worker, 'kube-2', (ANSIBLE / WORKER['SCRIPT']).read_text()).close()
+    trees = {worker: WORKER['lay_records'](worker, 'kube-2', True)}
+    place_key(worker, control, plan, 'kube-2')
+    data = {'kube-1-donnees': signed(control, plan, 'kube-1', 'DATA')}
+    run(worker, 'records-worker', 'teardown-worker', 'kube-2', data, 0, 'SEC65_TEARDOWN_COMPLETE', plan)
+    gone = {n: signed(control, plan, n) for n in ('kube-2', 'kube-3')}
+    busy, cp = control / 'busy', control / 'released'
+    make_cp(busy, 'records-busy', control, plan)
+    run(busy, 'records-busy', 'teardown-control-plane', 'kube-1', gone, 2,
+        'résidu non attribué : /var/lib/kubelet/pods/2eddebb2-', plan)
+    assert not (busy / JOURNAL).exists() and not (busy / 'fixture-actions').exists()
+    assert all(os.path.lexists(busy / path) for path in WORKER['records']('kube-1'))
+    make_cp(cp, 'records', control, plan)
+    trees[cp] = WORKER['records']('kube-1')
+    run(cp, 'records', 'teardown-control-plane', 'kube-1', gone, 0, 'SEC65_TEARDOWN_COMPLETE', plan)
+    run(cp, 'records', 'verify-teardown-control-plane', 'kube-1', gone, 0, 'SEC65_RECEIPT:', plan)
+    for root, tree in trees.items():
+        assert not (root / 'var/lib/cni/networks').exists()
+        for base in ('var/lib/kubelet', 'var/lib/etcd', 'etc/kubernetes'):
+            assert not [p for p in (root / base).rglob('*') if not p.is_dir()], base
+        # CNI results and configuration stay as recorded.
+        assert all((root / path).read_text() == 'sentinel' for path, (kind, _) in tree.items()
+                   if kind == 'f' and '/cni/' in path)
 
 
 def replay(temp, run, old, host):
