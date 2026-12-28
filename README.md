@@ -6,7 +6,7 @@ Repo GitOps **infra** du projet Epitech "KUBE — Sailing through the Clouds" (e
 
 ## Contenu
 
-- Provisioning Ansible : rebuild sur hôtes vierges ou [démontage contrôlé du lab SEC-65](./docs/SEC-65-cutover.md)
+- Provisioning Ansible : rebuild sur hôtes vierges, ou démontage contrôlé puis rebuild sur les mêmes VM (cluster v1.30.14 ou v1.37.4)
 - Traefik (Ingress), ArgoCD (GitOps), Headlamp (dashboard)
 - VictoriaMetrics (monitoring) + Loki/Grafana Alloy (logging)
 - Keycloak + dex (OIDC), RBAC, Sealed Secrets, ValidatingAdmissionPolicy
@@ -18,6 +18,11 @@ Repo GitOps **infra** du projet Epitech "KUBE — Sailing through the Clouds" (e
 
 ## Documentation
 
-Voir le [runbook de reconstruction SEC-65](./docs/SEC-65-findings.md) pour le provisionnement SSM local, le bootstrap GitOps sans prune et les garde-fous de restauration.
+Reconstruire le cluster (SEC-65), choisir **un** parcours :
+
+- [sans données](./docs/SEC-65-cutover.md) : rien à conserver, aucune sauvegarde ; situation actuelle et répétition de la soutenance ;
+- [avec données](./docs/SEC-65-avec-donnees.md) : sauvegardes prouvées avant de commencer.
+
+Phases communes (sessions SSM, init/join, bootstrap GitOps sans prune, restauration etcd) : [runbook SEC-65](./docs/SEC-65-findings.md).
 
 Voir [AGENT.md](./AGENT.md) pour le detail complet et [CONTRIBUTING.md](./CONTRIBUTING.md) pour la convention de commits.

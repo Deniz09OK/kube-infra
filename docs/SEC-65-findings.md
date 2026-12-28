@@ -2,7 +2,14 @@
 
 Ce runbook n'autorise ni destruction, ni publication, ni changement IAM/SG. Confirmer fenêtre, inventaire et cible avant toute exécution. Les procédures sur AWS/Kubernetes ci-dessous n'ont pas été exécutées lors de la validation locale.
 
-**Lab jetable, mêmes VM et aucun backup :** suivre d'abord la [procédure dédiée SEC-65](SEC-65-cutover.md), jusqu'aux trois preuves de démontage et à `prepare`. Les sections de sauvegarde/restauration de ce document concernent uniquement un parcours distinct où l'ancien cluster doit être conservé. Ne jamais les présenter comme un repli du démontage sans sauvegarde.
+Choisir le parcours avant d'ouvrir ce document, qui ne décrit que les phases communes :
+
+| Situation | Parcours | Sauvegarde |
+| --- | --- | --- |
+| Aucune donnée à conserver (aujourd'hui) | [Sans données](SEC-65-cutover.md) | Aucune, et aucun retour arrière |
+| MySQL, Keycloak, Sealed Secrets, VictoriaMetrics ou EFS à conserver | [Avec données](SEC-65-avec-donnees.md) | Obligatoire et restaurée à blanc avant de commencer |
+
+Sur hôtes vierges, commencer directement aux [phases locales](#phases-locales-dans-les-sessions-ssm).
 
 ## Versions et préflight
 
@@ -12,12 +19,9 @@ Ce runbook n'autorise ni destruction, ni publication, ni changement IAM/SG. Conf
 - Calico v3.33.1 (base v3.31.0, installé historiquement v3.28.0), manifeste vérifié par SHA-256, CIDR pods `192.168.0.0/16`. Argo CD v3.6.7 (base v3.5.6), manifeste amont local. Vérifier aussi les versions réellement en service.
 - [SEC-65](https://epitechmsc2027.atlassian.net/browse/SEC-65), [SEC-12](https://epitechmsc2027.atlassian.net/browse/SEC-12), [SEC-40](https://epitechmsc2027.atlassian.net/browse/SEC-40) et espace Confluence KUBE (Architecture, AWS, GitOps, Sécurité).
 
-## Garde-fous et sauvegardes avant intervention
+## Avant toute intervention
 
-1. Geler les écritures métier et la réconciliation automatique. Un second cluster ne doit pas écrire sur les mêmes données EFS. Garder l'ancien cluster et ses supports intacts. Aucune commande automatique de reset ou de destruction.
-2. **EFS / données métier** : inventorier file systems, access points, répertoires, PV/PVC, politiques `Retain`, UID/GID. Disposer d'un point de récupération EFS cohérent avec les écritures et du dump métier si applicable (SEC-40). Vérifier statut, date, intégrité, restauration isolée et lecture. etcd ne sauvegarde pas EFS. Ne pas supprimer de volume ou rebinder en écriture avant validation.
-3. **Sealed Secrets** : sauvegarder hors cluster, chiffrées, les clés du contrôleur (toutes les générations requises, pas seulement la partie publique) et relever leur namespace/paramètres. Tester la restauration dans un environnement isolé sans divulger les valeurs. Restaurer les clés avant le démarrage du contrôleur et la réconciliation des `SealedSecret`.
-4. **etcd / PKI** : pour pouvoir conserver le cluster, avoir un snapshot cohérent validé avec `etcdutl snapshot status`, une capture chiffrée des PKI (`/etc/kubernetes/pki`), des manifests statiques, des kubeconfigs autorisés et du matériel de chiffrement des secrets, si utilisé. Vérifier dates, intégrité, accès et restauration isolée aux versions etcd/Kubernetes appropriées. Ne jamais utiliser un même état avec deux serveurs actifs. Sans preuve de récupération : **NO-GO**.
+Geler les écritures métier et la réconciliation automatique ; deux clusters ne doivent jamais écrire sur les mêmes données EFS, ni deux serveurs démarrer sur le même état etcd. Les sauvegardes sont définies uniquement dans le [parcours avec données](SEC-65-avec-donnees.md#1-sauvegardes-avant-de-commencer) ; le [parcours sans données](SEC-65-cutover.md) n'en fait aucune.
 
 ## Phases locales dans les sessions SSM
 
@@ -136,7 +140,7 @@ test -z "$(git status --porcelain)" &&
 
 - Stop si API/nœuds/CNI instables, version ou SHA divergent, état partiel, sauvegarde non vérifiée ou diff Argo inattendu. Geler les écritures, contrôler les opérations Argo en cours. Ne tailler aucune CRD, namespace, PV/PVC ; ne pas remplacer le stockage etcd/EFS en place.
 - GitOps seul : **ne jamais changer `targetRevision` pour synchroniser directement un SHA historique brut**. Notamment `08220bc7164f3497711fcce9d17fa45237b035d8` contient des Applications `HEAD` avec `prune` et `selfHeal`. Geler les contrôleurs Argo et tous les producteurs (autres contrôleurs, pipelines, tâches planifiées), confirmer l'absence d'opérations en cours ou en attente ; si le gel/la preuve est impossible, **NO-GO**. Utiliser le dernier état opérationnel vérifié seulement comme référence : rendre hors cluster à partir du SHA et des dépendances épinglées. Construire un artefact JSONL contenant uniquement les objets approuvés, sans aucun `Application` ni `ApplicationSet` (pas de wrapper `List`), hook, workload de contrôle ni autre producteur. Vérifier le fichier final objet par objet (GVK, namespace, nom, schémas/CRD, données et diff), puis figer et approuver son empreinte. Exécuter le même préflight avec `--rollback` sur ce fichier. Garder le gel ; après approbation, revérifier empreinte et contexte, puis appliquer manuellement **exactement** ces objets, un par un en SSA `--field-manager=argocd-controller`, sans force ni prune ; arrêter au premier refus. Jamais le répertoire ou le SHA historique. Si un repli doit ensuite repasser sous GitOps, publier et reviewer un **nouveau** SHA assaini ; pas de downgrade à l'aveugle.
-- Cluster : revenir de préférence à l'ancien cluster intact, réseaux/données mis en cohérence sous maintenance. Sinon, séparer nouveau départ GitOps et restauration de l'ancien cluster. Restaurer etcd sur des supports isolés avec la PKI et le matériel de chiffrement compatibles, hors portée des anciens membres actifs. Appliquer la barrière ci-dessous. Restaurer les clés Sealed Secrets, vérifier déchiffrement et lecture EFS isolés ; restaurer EFS/dumps vers un chemin ou file system séparé si nécessaire. Ne rouvrir accès et écritures qu'après recette et accord. Aucune restauration n'a été validée localement.
+- Cluster (parcours avec données seulement ; après un démontage sans données, il n'existe aucun retour à l'ancien cluster) : revenir de préférence à l'ancien cluster s'il est encore intact, réseaux/données mis en cohérence sous maintenance. Sinon, séparer nouveau départ GitOps et restauration de l'ancien cluster. Restaurer etcd sur des supports isolés avec la PKI et le matériel de chiffrement compatibles, hors portée des anciens membres actifs. Appliquer la barrière ci-dessous. Restaurer les clés Sealed Secrets, vérifier déchiffrement et lecture EFS isolés ; restaurer EFS/dumps vers un chemin ou file system séparé si nécessaire. Ne rouvrir accès et écritures qu'après recette et accord. Aucune restauration n'a été validée localement.
 
 ### Restauration etcd : barrière avant démarrage des contrôleurs
 

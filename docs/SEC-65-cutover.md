@@ -1,4 +1,6 @@
-# SEC-65 — Reconstruction du lab sur les mêmes VM, sans sauvegarde
+# SEC-65 — Reconstruction sans données à conserver, sur les mêmes VM
+
+Parcours valable pour un cluster en **v1.30.14** (premier passage) ou en **v1.37.4** créé par ce `site.yml` (répétition). Une donnée à garder : [parcours avec données](SEC-65-avec-donnees.md).
 
 **Ce document n'est pas une autorisation d'intervenir.** Le patch et ses tests isolés ne qualifient ni le lab ni sa disponibilité. Base du patch : `c642056bd1795fd3619626a5e9d4c0d3a718c830`. Examiner le SHA/digest effectivement livré. Garder les mêmes VM, IP, disques, OS et accès SSM. Aucune sauvegarde, aucun snapshot, aucun export etcd/PKI, aucune suppression de PV/PVC, aucune action sur un volume, aucun changement IAM/SG ou de réseau hôte. Si des données de l'ancien Kubernetes ou des clés du contrôleur Sealed Secrets doivent être conservées et ne sont pas déjà provisionnables par une source autorisée, **ce parcours ne s'applique pas**. Ne pas découvrir cela après l'arrêt.
 
@@ -6,8 +8,8 @@
 
 - Le responsable du lab accepte la perte de l'ancien cluster et ouvre une fenêtre UTC d'au plus une heure pour le démontage, les preuves et `prepare` sur les trois hôtes. Le pilote de coupure exécute **une seule action à la fois**. Un second opérateur recoupe la cible, la preuve du poste précédent et la frontière etcd. Le propriétaire applicatif valide l'arrêt des producteurs, le caractère jetable de Kubernetes et l'innocuité des évictions avant tout changement. Ne jamais arrondir la fenêtre ni changer l'horloge pour passer un refus.
 - Rattacher chaque IP privée à l'instance/session attendue. Recouper UUID DMI, boot, rôle, ancien nom/UID Node et IP interne dans l'ancienne API, support hôte de `/` (type et partition approuvés, pas uniquement le nom Linux) ; vérifier SSM dans les trois sessions locales. Qualifier les PV/PVC/access points/répertoires EFS, les EBS, les montages et alias dans les namespaces concernés et les consommateurs externes ; geler les écritures et empêcher la recréation de workloads. Maintenir le gel et le verrou d'exploitation jusqu'à la recette. Le playbook ne peut exclure un opérateur root concurrent ni un producteur externe.
-- **Premier prérequis encore non démontré sur le lab : la libération native de `kube-2`**. Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Ne pas utiliser `--force`, `--delete-emptydir-data`, `umount` forcé, purge CNI/CRI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
-- Avant d'engager les workers, qualifier aussi la possibilité d'atteindre sur `kube-1` le profil v1.30.14 attendu : quatre pods statiques kubeadm en réseau hôte, un conteneur actif par sandbox, etcd TLS local et empilé, data-dir `/var/lib/etcd` sur la partition racine autorisée, pas de répertoire WAL déplacé ni de membre externe. Aucune tolérance automatique pour des restes CRI, un profil d'unité systemd non attendu, des fichiers supplémentaires ou des liens/montages protégés. Consigner ce qui doit rester inchangé en fin de fenêtre.
+- **Premier prérequis : la libération native de `kube-2`** (obtenue lors de la bascule depuis la v1.30.14, pas encore répétée en v1.37.4). Avec ancienne API, CNI et kubelet encore actifs, le propriétaire applicatif gèle Argo et autres producteurs puis libère uniquement les workloads approuvés (cordon/évictions normales, en respectant PDB et volumes). Qualifier séparément les DaemonSets et autres workloads tolérant le cordon : `drain --ignore-daemonsets` les laisse en place. Attendre la fin de la terminaison, du démontage naturel des volumes et du nettoyage CNI, puis la collecte des sandboxes **y compris NotReady**, et des conteneurs. Le playbook exige leur absence avant d'arrêter le kubelet ; il ne choisit pas quels workloads ou DaemonSets supprimer à la place du propriétaire. Ne pas utiliser `--force`, `--delete-emptydir-data`, `umount` forcé, purge CNI/CRI ou suppression d'un marqueur pour passer. Si cet état n'est pas réalisable sans toucher aux données protégées : **NO-GO**, arrêter sur `kube-2`.
+- Avant d'engager les workers, qualifier aussi la possibilité d'atteindre sur `kube-1` le profil attendu pour la version du plan ([tableau](#profils-de-version)) : quatre pods statiques kubeadm en réseau hôte, un conteneur actif par sandbox, etcd TLS local et empilé, data-dir `/var/lib/etcd` sur la partition racine autorisée, pas de répertoire WAL déplacé ni de membre externe. Aucune tolérance automatique pour des restes CRI, un profil d'unité systemd non attendu, des fichiers supplémentaires ou des liens/montages protégés. Consigner ce qui doit rester inchangé en fin de fenêtre.
 
 ## 2. Cible, plan et preuves
 
@@ -33,6 +35,8 @@ Créer hors Git un `plan-sec65.json` identique sur chaque nœud. Sous `sec65_old
 | Clé | Valeur à transmettre |
 | --- | --- |
 | `authorization` | `SEC-65:lab-disposable-no-backup` |
+| `cluster_version` | Version du cluster **à démonter** : `1.30.14` ou `1.37.4`, rien d'autre. Refus si elle diffère du binaire `kubeadm`, du kubelet vu par l'API, de l'API ou de la série d'etcd (3.5 / 3.7) |
+| `accepted_data_loss` | Absent dans ce parcours. Un PV, un PVC ou une clé Sealed Secrets trouvé entraîne un refus : passer au [parcours avec données](SEC-65-avec-donnees.md) |
 | `maintenance` | `native-release-and-protected-host-paths-reviewed` (consigne l'accord, ne prouve pas le gel) |
 | `run_id` | UUID de campagne nouveau, minuscules, identique sur les trois nœuds |
 | `ca_file_sha256` | SHA-256 du **fichier** `/etc/kubernetes/pki/ca.crt` public de l'ancien kube-1 ; pas l'empreinte SPKI de join |
@@ -43,6 +47,14 @@ Le hash canonique du plan lie chaque signature à la fenêtre, à la CA publique
 
 ## 3. Coupure : kube-2, kube-3, puis kube-1
 
+**D'abord, sur `kube-1`, prouver l'absence de données.** Obligatoire avant le premier worker d'un cluster v1.37.4 ; conseillé en v1.30.14, dont l'enchaînement reste inchangé. Lecture seule, aucun arrêt :
+
+```bash
+ansible-playbook ansible/playbooks/site.yml --limit kube-1 --tags verify-data-control-plane -e @plan-sec65.json -e @recus-sec65.json
+```
+
+Enregistrer le reçu sous le nom `kube-1-donnees`. Seuls des noms sont affichés, jamais une valeur. Pour les deux versions, `teardown-control-plane` refait ce contrôle juste avant l'arrêt.
+
 Sur `kube-2`, après sa libération native vérifiée, une seule phase à la fois :
 
 ```bash
@@ -50,7 +62,7 @@ ansible-playbook ansible/playbooks/site.yml --limit kube-2 --tags teardown-worke
 ansible-playbook ansible/playbooks/site.yml --limit kube-2 --tags verify-teardown-worker -e @plan-sec65.json -e @recus-sec65.json
 ```
 
-Attendre `SEC65_TEARDOWN_COMPLETE` puis le reçu du test indépendant. La phase atteste l'identité, le kubeconfig projeté et la CA publique de l'ancien worker, l'origine des chemins, le périmètre et le CRI vide ; elle arrête si nécessaire **ce kubelet seul** avant l'unique `kubeadm v1.30.14 reset phase cleanup-node` (pas de tmp, ni de reset global, ni d'intervention etcd). Elle relit l'absence de résidus, masque kubelet de façon persistante, et journalise son achèvement. Le journal est créé exclusivement et synchronisé avant action. `verify-*` exige journal terminé, absence de marqueurs, CRI vide et masque persistant ; seul ce contrôle émet le reçu. Garder kubelet masqué, aucun `prepare`/join anticipé. Passer le reçu de `kube-2` à `kube-3`, puis libérer `kube-3` et exécuter les mêmes deux tags avec `--limit kube-3` dans sa session. `teardown-worker` de `kube-3` vérifie la preuve de `kube-2` avant toute écriture.
+Attendre `SEC65_TEARDOWN_COMPLETE` puis le reçu du test indépendant. La phase atteste l'identité, le kubeconfig projeté et la CA publique de l'ancien worker, l'origine des chemins, le périmètre et le CRI vide ; elle arrête si nécessaire **ce kubelet seul**, puis exécute une seule fois `kubeadm reset phase cleanup-node` dans la version du plan (pas de tmp, ni de reset global, ni d'intervention etcd). Elle relit l'absence de résidus, masque kubelet de façon persistante, et journalise son achèvement. Le journal est créé exclusivement et synchronisé avant action. `verify-*` exige journal terminé, absence de marqueurs, CRI vide et masque persistant ; seul ce contrôle émet le reçu. Garder kubelet masqué, aucun `prepare`/join anticipé. Passer le reçu de `kube-2` à `kube-3`, puis libérer `kube-3` et exécuter les mêmes deux tags avec `--limit kube-3` dans sa session. `teardown-worker` de `kube-3` vérifie la preuve de `kube-2` avant toute écriture.
 
 Sur `kube-1`, le tag optionnel `preflight-teardown-control-plane` (mêmes plan/limit) observe le placement local **sans** tester l'appartenance etcd et **sans** armer. Un succès de ce tag ne permet pas la coupure. Après les deux reçus, et une fois libérés tous les workloads de `kube-1` **sauf** les quatre pods statiques, le pilote et le témoin valident la bascule irréversible avant de lancer :
 
@@ -67,7 +79,7 @@ Cette phase vérifie signatures, identité, sockets/PID CRI, listener etcd, chem
 
 - Refus avant `BEGIN` : ne pas « réparer » l'hôte pour faire passer la garde. Relever le premier écart (cible, montage, workload, rôle, preuve, fenêtre) et confirmer dans la session d'origine que la phase n'a commencé aucune action. Une lecture ou une nouvelle tentative **explicitement autorisée**, après levée de l'écart et sans tentative précédente indéterminée, n'est pas un retry automatique.
 - Erreur, timeout, interruption, réponse inattendue **après `BEGIN`** ou résultat inconnu : verrouiller la maintenance, **ne pas relancer**, ne pas démasquer, redémarrer, supprimer ou réécrire un témoin. Relire le journal `/var/lib/kube-sec65/teardown.log`, collecter seulement ses métadonnées et le code retour avec l'identité de session ; vérifier que l'ancien processus et tout job systemd/CRI sont terminés ; contrôler localement état unité, sandboxes, montages et arborescences. Le marqueur worker historique sous `/run` est secondaire et peut disparaître au reboot, pas le journal. Reboot ou plan différent ne réarme pas. Sans `COMPLETE` concordant, même si les chemins semblent vides, pas de signature ni de `prepare`, et pas d'adoption automatique du journal. Après `IRREVERSIBLE_ETCD_DELETE`, traiter l'ancien état comme perdu jusqu'à preuve contraire. Toute décision de reprise ou de récupération de l'infrastructure est une procédure distincte, approuvée et revue ; ne pas inventer un rollback.
-- Avec `COMPLETE` concordant dans le même boot et dans la fenêtre, répéter uniquement `verify-*` avant le début de `prepare`, si une sortie a été perdue. Un nouveau démontage est refusé. Ne jamais créer un nouveau plan pour contourner un délai ou un journal. Les journaux, les clés locales et les preuves ne doivent pas être effacés pendant la recette ; toute clôture/rotation future est une opération distincte, après revue.
+- Avec `COMPLETE` concordant dans le même boot et dans la fenêtre, répéter uniquement `verify-*` avant le début de `prepare`, si une sortie a été perdue. Un nouveau démontage est refusé. Ne jamais créer un nouveau plan pour contourner un délai ou un journal. Les journaux, les clés locales et les preuves ne doivent pas être effacés ; la seule rotation admise est [l'archivage](#6-nouvelle-campagne-sur-les-mêmes-hôtes), une fois le nœud reconstruit.
 
 ## 5. Reconstruction et recette
 
@@ -81,7 +93,41 @@ Renseigner `noeud` avec le seul alias correspondant à la session. `prepare` ref
 
 Enchaîner [les phases locales `control-plane`, `join-token`, `worker`](SEC-65-findings.md#phases-locales-dans-les-sessions-ssm) : API prête et Calico local prêt avant de créer un jeton court à la fois, transfert autorisé et join du worker correspondant. Vérifier 3 nœuds `Ready` en `v1.37.4`, Calico `v3.33.1` et CoreDNS disponibles, DNS/flux entre nœuds, IP/volumes protégés et accès SSM inchangés. Ne réutiliser aucun kubeconfig de l'ancien cluster. Tester en lecture les volumes attendus et faire rouvrir les écritures par leur propriétaire, seulement après validation.
 
-Puis [bootstrap Argo CD v3.6.7](SEC-65-findings.md#bootstrap-gitops-sans-prune), seulement avec une publication du SHA approuvée séparément : CRD, contrôleurs et `AppProject` prêts ; révision complète, préflight SSA exact, sync manuel sans prune, `kube-infra` `Synced`/`Healthy` au SHA attendu. Pas d'auto-sync ni de prune ajoutés dans cette procédure. Pour le rejeu de la démo, repartir d'hôtes vierges ou d'une **nouvelle** procédure de démontage qualifiée pour la version alors en place ; la garde ancienne v1.30.14 ne permet pas de détruire le cluster v1.37.4. Un succès offline ne vaut pas une répétition réelle.
+Puis [bootstrap Argo CD v3.6.7](SEC-65-findings.md#bootstrap-gitops-sans-prune), seulement avec une publication du SHA approuvée séparément : CRD, contrôleurs et `AppProject` prêts ; révision complète, préflight SSA exact, sync manuel sans prune, `kube-infra` `Synced`/`Healthy` au SHA attendu. Pas d'auto-sync ni de prune ajoutés dans cette procédure. Pour rejouer la démo, suivre la section 6. Un succès offline ne vaut pas une répétition réelle.
+
+## 6. Nouvelle campagne sur les mêmes hôtes
+
+Conserver le plan de chaque campagne (il ne contient aucun secret) : son empreinte dans le journal est la seule preuve acceptée pour archiver. Une fois les trois nœuds reconstruits et recettés, dans chaque session, avec le plan de la campagne **terminée** :
+
+```bash
+ansible-playbook ansible/playbooks/site.yml --limit "$noeud" --tags archive-campaign -e @plan-precedent.json
+```
+
+Attendre `SEC65_CAMPAIGN_ARCHIVED` : journal et clé sont déplacés, intacts, dans `/var/lib/kube-sec65/archive/<run_id>/`. Refus si la campagne n'est pas `COMPLETE`, si le plan n'est pas le sien ou si le nœud n'est pas reconstruit. Après une interruption, relancer la même commande est sûr.
+
+Créer ensuite une nouvelle clé sur chaque nœud (le répertoire existe déjà) :
+
+```bash
+sudo sh -c 'umask 077; set -C; /usr/bin/openssl genpkey -algorithm ED25519 > /var/lib/kube-sec65/attest.key'
+```
+
+Puis reprendre à la section 1 avec un nouveau plan : nouveau `run_id`, nouvelles clés publiques, nouvelle empreinte de CA, boots relus, `cluster_version` `1.37.4`, et un fichier de reçus vide. Un `run_id` archivé est toujours refusé. Ne jamais changer de checkout pendant une campagne.
+
+## Profils de version
+
+v1.30.14 : profil corrigé pendant la bascule réelle, jusqu'à ce qu'elle passe. v1.37.4 : fichiers relevés sur `kube-1` et `kube-2` reconstruits ; **aucun démontage v1.37.4 n'a encore eu lieu sur les VM**, l'arrêt vient des sources.
+
+| Point | v1.30.14 | v1.37.4 | Traitement |
+| --- | --- | --- | --- |
+| Images | Selon kubeadm | Selon kubeadm | Aucun nom d'image supposé ; versions lues par l'API et etcd |
+| Manifests et PKI | 4 manifests, mêmes noms | Identiques | Liste commune |
+| etcd | 3.5.15, options `--experimental-*` | 3.7.0, `--feature-gates` | Mêmes fichiers et même JSON `etcdctl` ; série vérifiée |
+| `/var/lib/kubelet` | Liste commune, avec `checkpoints` et `plugins` | En plus : `image_manager/`, `allocated_pods_state`, `actuated_pods_state`, `dra_manager_state`, `pods-api/` | Liste fermée ; `dra_health_state` (écrit seulement avec un pilote DRA, absent des VM) est refusé |
+| Arrêt du kubelet | — | Supprime le socket `pods-api` | Seule la date de ce répertoire peut changer |
+| Pods statiques | UID de 32 hexadécimaux | Identique, autre algorithme | Même contrôle : dossier `plugins` et tous les journaux de terminaison en mode 0666 acceptés, aucun autre fichier |
+| `/var/lib/cni/networks` | Laissé vide par Calico | Identique | Retiré s'il est vide ; un bail restant entraîne un refus |
+| `/var/lib/cni/results`, `/etc/cni/net.d` | Hors périmètre | Présents (caches `cni-loopback-*` et `k8s-pod-network-*`, configuration Calico) | Jamais touchés |
+| Fichiers des autres pods | — | `pods/<uid>/…` tant que le pod existe | Refus : le nœud n'est pas libéré |
 
 ## Preuves hors lab reproductibles
 
