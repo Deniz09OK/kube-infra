@@ -54,6 +54,7 @@ CASES = [
     ('resume-restricted-replace', 'control-plane', 'taint-noexecute', None),
     ('resume-restricted-cleanup', 'control-plane', 'taint-mixed', None),
     ('verify-taint-after-write', 'control-plane', 'taint-write-ignored', 'Le taint du control plane diverge'),
+    ('resume-without-public-san', 'control-plane', 'san-missing', 'Vérifier le SAN public dans le certificat existant'),
     ('issue-gated', 'join-token', '', 'Générer un jeton à durée de vie'),
     ('worker-invalid-ca', 'worker', 'bad-ca', 'Fournir kube_discovery_ca_hash'),
     ('worker-malformed-size', 'worker', 'bad-size', 'stat.size in'),
@@ -125,7 +126,7 @@ def run(case, root, bin_dir, ansible, port):
             'distribution_major_version': '2023', 'architecture': 'aarch64', 'user_id': 'ec2-user',
             'all_ipv4_addresses': ['192.0.2.10' if fault == 'wrong-ip' else node_ip],
         },
-        'kube_api_private_ip': PLAN, 'kube_existing_paths': existing, 'kube_gate_retry_delay': 0,
+        'kube_api_private_ip': PLAN, 'kube_api_public_san': '192.0.2.20', 'kube_existing_paths': existing, 'kube_gate_retry_delay': 0,
         'kube_cri_socket': 'unix:///run/wrong.sock' if fault == 'wrong-socket' else 'unix:///run/containerd/containerd.sock',
         'kube_discovery_ca_hash': 'invalid' if fault == 'bad-ca' else 'sha256:' + 'a' * 64,
         'calico_manifest_url': manifest.as_uri(),
@@ -165,7 +166,7 @@ def run(case, root, bin_dir, ansible, port):
               'template refusé avant toute attente de pod, même si le pod local est sain')
     if label == 'issue-gated':
         prove((tmp / 'issue-gate-reached').is_file() and len(mutations) == 1 and mutations[-1][0] == 'kubeadm', 'frontière du jeton')
-    elif label.startswith('resume-') or label == 'verify-taint-after-write':
+    elif (label.startswith('resume-') and fault != 'san-missing') or label == 'verify-taint-after-write':
         prove((tmp / 'calico-applied').is_file(), 'reprise Calico')
         expect_taint = label != 'resume-already-converged'
         prove(len(mutations) == (2 if expect_taint else 1) and sum('taint' in call for call in mutations) == expect_taint,
@@ -219,7 +220,7 @@ def main():
         root = Path(name)
         bin_dir = root / 'bin'
         bin_dir.mkdir()
-        for command in ('rpm', 'crictl', 'kubectl', 'systemctl', 'kubeadm', 'python3'):
+        for command in ('rpm', 'crictl', 'kubectl', 'systemctl', 'kubeadm', 'openssl', 'python3'):
             fake = bin_dir / command
             body = (HERE / 'fixture_cli.py').read_text().split('\n', 1)[1]
             fake.write_text(f'#!{sys.executable}\n{body}')

@@ -72,13 +72,14 @@ Le mecanisme est la `replacements` de [base/kustomization.yaml](../base/kustomiz
 
 Elle ne traite que les hosts d'Ingress. Les autres endroits qui auront besoin du nom devront etre ajoutes comme nouvelles `targets` de la meme source quand leur ticket arrivera : `url` d'ArgoCD dans `argocd-cm`, issuer OIDC de dex, hostname de Keycloak, etc. On garde ainsi un seul endroit a modifier.
 
-Le repo **kube-app** est une autre Application ArgoCD (chart Helm) et ne passe pas par ce rendu. Son host `app.63.188.247.207.sslip.io` est donc a renseigner dans ses propres values. C'est le seul second endroit a mettre a jour si l'IP change.
+Le repo **kube-app** est une autre Application ArgoCD (chart Helm) et ne passe pas par ce rendu. Son host `app.63.188.247.207.sslip.io` est donc a renseigner dans ses propres values. Si l'IP change, il faut donc aussi le mettre a jour, ainsi que `kube_api_public_san` (voir ci-dessous).
 
 ## Changer d'IP ou passer a nip.io
 
 1. Modifier `data.suffix` dans `base/cluster-domain.yaml` (par exemple `63.188.247.207.nip.io`, qui suit le meme format).
 2. Mettre a jour le host dans les values de kube-app.
-3. Merger : ArgoCD regenere tous les Ingress. cert-manager demandera de nouveaux certificats pour les nouveaux noms.
+3. Si l'IP elle-meme change : mettre a jour `kube_api_public_san` dans `ansible/inventory/group_vars/k8s_cluster.yml`, puis [reemettre le certificat de l'API](SEC-65-findings.md#réémettre-le-certificat-de-lapi-si-son-san-change).
+4. Merger : ArgoCD regenere tous les Ingress. cert-manager demandera de nouveaux certificats pour les nouveaux noms.
 
 Attention : les certificats Let's Encrypt sont lies aux noms. Changer de suffixe trop souvent peut atteindre les limites de debit de Let's Encrypt.
 

@@ -13,7 +13,7 @@ Sur hôtes vierges, commencer directement aux [phases locales](#phases-locales-d
 
 ## Versions et préflight
 
-- Base Git auditée `356902ba58bc39b728c1149685d82437297ffbc4` ; ancienne référence installée SEC-12 `08220bc7164f3497711fcce9d17fa45237b035d8`, pas l'état observé du lab. L'inventaire reprend ses IP privées : les confirmer sur chaque VM. Vérifier compte/région/instance, clé de CA, CIDR VPC/pods/services non chevauchants et flux déjà approuvés (API privée TCP/6443, CNI/DNS, dépôts et registres, EFS). SAN public seulement si IP stable explicitement prévue (`kube_api_public_san`), sans changer l'endpoint de join ni ouvrir le réseau.
+- Base Git auditée `356902ba58bc39b728c1149685d82437297ffbc4` ; ancienne référence installée SEC-12 `08220bc7164f3497711fcce9d17fa45237b035d8`, pas l'état observé du lab. L'inventaire reprend ses IP privées : les confirmer sur chaque VM. Vérifier compte/région/instance, clé de CA, CIDR VPC/pods/services non chevauchants et flux déjà approuvés (API privée TCP/6443, CNI/DNS, dépôts et registres, EFS). SAN public seulement si IP stable explicitement prévue (`kube_api_public_san`, renseigné avec l'Elastic IP de kube-1), sans changer l'endpoint de join ni ouvrir le réseau.
 - Amazon Linux 2023 ARM64, `ec2-user`, `dnf`. kubeadm/kubelet/kubectl `0:1.37.4-150500.1.1.aarch64` ; dépôt `v1.37` avec clé épinglée et GPG pour métadonnées et RPM. L'epoch, la version, la release, l'architecture et l'unicité de chacun des trois RPM sont relus avant init/join. Arrêter en cas de signature ou de version invalide ; pas de contournement GPG ni downgrade.
 - `containerd` 2.x, TOML v3, `SystemdCgroup=true`. Après préparation puis avant init/join, vérifier en lecture seule le PID actif de `containerd.service`, sa commande, la configuration exacte sans imports antérieure au démarrage et le socket d'écoute de ce même PID. Ce contrôle couvre `pinned_images.sandbox`, absent de la réponse CRI Status de containerd 2.x. `crictl` interroge le service CRI v1 et le service images sur `unix:///run/containerd/containerd.sock` : `RuntimeReady` et cgroups systemd du runtime actif obligatoires ; `NetworkReady` peut attendre Calico. Le moindre écart bloque la phase sans relancer le runtime. **Le sandbox CRI SEC-65 est `pause:3.10.1` ; kubeadm v1.37.4 référence `pause:3.10.2`**. Le contrôle affiche cet écart sans neutraliser les vérifications kubeadm et sans afficher ses sorties sensibles. Si kubeadm bloque, ne pas modifier les pins sans décision explicite.
 - Calico v3.33.1 (base v3.31.0, installé historiquement v3.28.0), manifeste vérifié par SHA-256, CIDR pods `192.168.0.0/16`. Argo CD v3.6.7 (base v3.5.6), manifeste amont local. Vérifier aussi les versions réellement en service.
@@ -80,6 +80,33 @@ Utiliser un canal confidentiel approuvé ou les sessions SSM existantes avec **O
 **Après interruption SSM** : confirmer que l'exécution précédente est terminée. Sans lire le contenu ni suivre de lien, inventorier le jeton `/run/kube-sec65.token`, les configs `/run/kube-sec65-join-*`, les temporaires Ansible de la session dans `/dev/shm` et les enveloppes/clés de transfert aux deux extrémités. Retirer seulement les fichiers et répertoires privés identifiés et autorisés ; traiter toute entrée rejetée, ambiguë ou liée hors du playbook. Faire expirer ou révoquer le jeton précédent par son ID (jamais sa valeur complète). Vérifier sur le control plane le nom et l'IP du worker. Ne délivrer un nouveau jeton que si le worker est vierge et le nom/IP libres ; avec un join achevé, vérifier l'état sans nouveau jeton. Avec état partiel/ambigu, arrêter sans reset, conserver journaux et données, diagnostiquer sous procédure approuvée. Redacter toute valeur sensible, en particulier dans les sorties kubeadm.
 
 **Promotion après les joins**, avant GitOps : contrôler trois nœuds `Ready` (`kubectl get nodes -o wide`) aux IP/versions prévues ; exiger `kubectl -n kube-system rollout status --timeout=180s` pour `daemonset/calico-node`, `deployment/calico-kube-controllers` et `deployment/coredns` (une commande par objet). Vérifier un pod `calico-node` v3.33.1 prêt par nœud, le contrôleur `quay.io/calico/calico:v3.33.1` disponible, les flux inter-nœuds, le DNS, les pulls, les cgroups et les volumes. Pas de promotion si l'un de ces contrôles échoue.
+
+## Réémettre le certificat de l'API si son SAN change
+
+`kubeadm init` lit `kube_api_public_san` à la création du cluster. Sur un cluster existant, la phase `control-plane` vérifie ce SAN mais ne régénère rien : elle échoue tant que le certificat ne le contient pas. Le réémettre alors sur `kube-1`, dans la session et l'environnement des [phases locales](#phases-locales-dans-les-sessions-ssm). L'API est indisponible quelques dizaines de secondes. La CA et les autres certificats ne changent pas.
+
+1. Rendre la configuration depuis le gabarit du dépôt :
+
+   ```bash
+   ansible kube-1 -b -m ansible.builtin.template -a "src=$PWD/ansible/roles/control_plane/templates/kubeadm-init.yml.j2 \
+     dest=/run/kube-sec65-init.yml mode=0600 validate='kubeadm config validate --config %s'"
+   ```
+
+2. En root (`sudo -i`), mettre l'ancienne paire de côté, car kubeadm réutilise un certificat présent. Réémettre, contrôler, puis relancer le seul conteneur `kube-apiserver` (le kubelet le recrée) :
+
+   ```bash
+   umask 077; pki=/etc/kubernetes/pki; old=/run/kube-sec65-san
+   mkdir "$old" && mv "$pki"/apiserver.{crt,key} "$old"/ &&
+     kubeadm init phase certs apiserver --config /run/kube-sec65-init.yml &&
+     openssl verify -CAfile "$pki/ca.crt" "$pki/apiserver.crt" &&
+     openssl x509 -in "$pki/apiserver.crt" -noout -ext subjectAltName &&
+     crictl stop "$(crictl ps -q --name '^kube-apiserver$')"
+   kubectl --kubeconfig=/etc/kubernetes/admin.conf get --raw=/readyz   # à répéter jusqu'à « ok »
+   ```
+
+3. En cas d'échec, remettre les deux fichiers de `$old` dans `$pki` et relancer le même conteneur. Après succès, supprimer `$old` (il contient une clé privée) et `/run/kube-sec65-init.yml`, puis relancer la phase `control-plane` : elle doit réussir.
+
+La ConfigMap `kubeadm-config` garde l'ancienne liste `certSANs` : cette procédure ne la modifie pas.
 
 ## Bootstrap GitOps, sans prune
 

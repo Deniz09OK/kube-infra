@@ -6,8 +6,9 @@ kube_rpm_release: "150500.1.1"
 # IP privée VPC explicite du control plane, à valider avant la reconstruction.
 kube_api_private_ip: "10.0.0.98"
 kube_control_plane_endpoint: "{{ kube_api_private_ip }}:6443"
-# Facultatif : IP publique stable déjà approuvée, SAN uniquement (pas d'écoute/SG).
-kube_api_public_san: ""
+# Elastic IP de kube-1 (docs/hostnames.md), SAN uniquement : ni écoute, ni ouverture du port 6443. "" pour l'omettre.
+# Sur un cluster existant, réémettre d'abord le certificat : docs/SEC-65-findings.md.
+kube_api_public_san: "63.188.247.207"
 kube_cri_socket: unix:///run/containerd/containerd.sock
 kube_bootstrap_token_file: /run/kube-sec65.token
 pod_network_cidr: 192.168.0.0/16

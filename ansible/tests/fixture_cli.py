@@ -159,6 +159,10 @@ elif name == 'crictl':
         print('{}')
 elif name == 'kubectl':
     kubectl()
+elif name == 'openssl':
+    require(args == ['x509', '-in', '/etc/kubernetes/pki/apiserver.crt', '-noout', '-checkip', '192.0.2.20'])
+    if fault == 'san-missing':
+        sys.exit(1)
 elif name == 'systemctl':
     require(args == ['is-active', '--quiet', 'kubelet'])
 elif name == 'kubeadm':
