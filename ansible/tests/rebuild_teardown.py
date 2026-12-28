@@ -21,6 +21,7 @@ CP = runpy.run_path(str(ANSIBLE / 'tests/teardown_control_plane_preflight.py'))
 WORKER = runpy.run_path(str(ANSIBLE / 'tests/teardown_worker.py'))
 IP = CP['IP']
 JOURNAL = 'var/lib/kube-sec65/teardown.log'
+PACKAGES = ('kubeadm', 'kubelet', 'kubectl', 'cri-tools', 'kubernetes-cni', 'containerd', 'runc')
 PREFIX = ('  become: true\n  no_log: true\n  ansible.builtin.command:\n'
           '    expand_argument_vars: false\n    argv:\n      - /usr/bin/python3\n      - -I\n      - -c\n')
 
@@ -167,6 +168,13 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
 
     class Double(base):
         def unit(self, name, *properties):
+            packages = (root / 'fixture-packages').read_text().split() if (root / 'fixture-packages').exists() else ()
+            if packages == [] and not phase.is_symlink():
+                assert properties == ('LoadState',), properties
+                return {'LoadState': 'not-found'}
+            if name == 'containerd.service':
+                assert properties == ('ActiveState',), properties
+                return {'ActiveState': 'inactive' if (root / 'fixture-runtime-stopped').exists() else 'active'}
             assert name == ns['UNIT'], name
             loaded = 'masked' if phase.is_symlink() else 'loaded'
             active = not phase.is_symlink() and not (root / 'fixture-stopped').exists()
@@ -189,7 +197,10 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
             assert isinstance(args, tuple)
             if args[0] == ns['SYSTEMCTL']:
                 self.alter(args)
-                if args[1:] == ('stop', ns['UNIT']):
+                if args[1:] in (('disable', '--now', 'containerd.service'), ('daemon-reload',)):
+                    if args[1] == 'disable':
+                        (root / 'fixture-runtime-stopped').touch()
+                elif args[1:] == ('stop', ns['UNIT']):
                     assert not cp_action or (root / 'var/lib/etcd/member/snap/db').exists()
                     (root / 'fixture-stopped').touch()
                     # The 1.37 kubelet gracefully stops its pods API server, which unlinks the socket.
@@ -203,6 +214,23 @@ def transport(case, root, source, worker_source, cp_source, tag, node, raw, proo
                     phase.unlink()
                 else:
                     raise AssertionError(args)
+                return ''
+            if args[0] == '/usr/bin/rpm':
+                packages = root / 'fixture-packages'
+                rpms = packages.read_text().split()
+                if args[1:] == ('-qa', '--qf', '%{NAME}\\n'):
+                    return '\n'.join(rpms) + '\n'
+                inside = [n for n in rpms if n in PACKAGES]
+                if args[1:] == ('-e', '--test', *inside):
+                    if case == 'wipe-dependent':
+                        raise sp.CalledProcessError(1, args, '', 'error: Failed dependencies:\n'
+                                                    '\tcontainerd is needed by (installed) docker-25.0.8-1.aarch64\n')
+                    return ''
+                assert args[1:] == ('-e', *inside) and (root / 'fixture-runtime-stopped').exists(), args
+                self.alter(args)
+                if case == 'wipe-interrupt':
+                    os.kill(os.getpid(), signal.SIGTERM)
+                packages.write_text('')  # Seuls les nôtres étaient suivis ici : voir PACKAGES.
                 return ''
             if args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
                 return 'v1.36.0\n' if case == 'wrong-binary' else version + '\n'
@@ -348,7 +376,8 @@ def exercise():
             got = sp.run(cmd, env=env, text=True, capture_output=True, timeout=40)
             assert got.returncode == rc and msg in got.stdout, case + '\n' + got.stdout + got.stderr
             print(f'{case}: ansible_rc={got.returncode}, expected={msg}', flush=True)
-            for path in ('mnt/efs/owned', 'etc/cni/net.d/keep', 'var/lib/containerd/keep', 'etc/amazon/ssm/keep'):
+            removed = ('etc/cni/net.d/keep', 'var/lib/containerd/keep') if (root / 'fixture-wiped').exists() else ()
+            for path in {'mnt/efs/owned', 'etc/cni/net.d/keep', 'var/lib/containerd/keep', 'etc/amazon/ssm/keep'} - set(removed):
                 assert (root / path).read_text() == 'sentinel', (case, path)
             return got.stdout
 
@@ -406,6 +435,7 @@ def exercise():
                 assert not (root / 'var/lib/cni/networks').exists()
                 cp_proof = proof(run(root, 'control-plane-verify', 'verify-teardown-control-plane', 'kube-1', valid, 0, 'SEC65_RECEIPT:'))
                 run(root, 'no-destructive-replay', 'teardown-control-plane', 'kube-1', valid, 2, 'utiliser la vérification')
+                wiping(run, second, root, temp / 'worker-incomplete', valid, cp_proof)
                 out = run(first, 'prepare-blocked', 'prepare', 'kube-2', valid, 2, 'preuve manquante : kube-1')
                 assert 'FIXTURE-PREPARE' not in out
                 run(first, 'prepare-gate', 'prepare', 'kube-2', valid | {'kube-1': cp_proof}, 0, 'SEC65_PREPARE_UNMASKED')
@@ -418,6 +448,49 @@ def exercise():
         assert not (root / JOURNAL).exists() and (root / 'var/lib/etcd/member/snap/db').is_file()
 
         replay(temp, run, plan, first)
+
+
+def wiping(run, host, stopped_cp, live, valid, cp_proof):
+    """wipe-node: closed perimeter, only after the proven teardown of the three nodes."""
+    proofs = valid | {'kube-1': cp_proof}
+    ours = ('etc/yum.repos.d/kubernetes.repo', 'etc/pki/rpm-gpg/RPM-GPG-KEY-kubernetes', 'etc/modules-load.d/k8s.conf',
+            'etc/sysctl.d/k8s.conf', 'etc/containerd/config.toml', 'opt/cni/bin/calico', 'var/log/pods/a/0.log')
+    others = ('etc/yum.repos.d/amazonlinux.repo', 'etc/sysctl.d/99-hote.conf', 'usr/bin/kernel', 'opt/aws/keep')
+    for root in (host, stopped_cp, live):
+        for path in ours + others:
+            WORKER['write'](root / path, 'sentinel')
+        (root / 'fixture-packages').write_text('\n'.join(PACKAGES))
+    (host / 'var/lib/containerd/lien').symlink_to(host / 'mnt/efs')  # Jamais suivi.
+    log = host / 'var/lib/kube-sec65/wipe.log'
+    before = (host / 'fixture-actions').read_text()
+
+    run(live, 'wipe-live', 'wipe-node', 'kube-1', proofs, 2, 'remise à nu interdite sans démontage terminé')
+    run(host, 'wipe-without-proof', 'wipe-node', 'kube-3', valid, 2, 'preuve manquante : kube-1')
+    run(host, 'worker-still-busy', 'wipe-node', 'kube-3', proofs, 2, 'CRI non libéré')
+    run(host, 'wipe-dependent', 'wipe-node', 'kube-3', proofs, 2, 'paquet hors liste à retirer aussi : docker-25.0.8-1.aarch64')
+    mounts = host / 'proc/self/mountinfo'
+    text = mounts.read_text()
+    for target in ('/var/lib/containerd/reste', '/opt/cni'):
+        mounts.write_text(text + f'99 1 0:77 / {target} rw - tmpfs tmpfs rw\n')
+        run(host, 'wipe-mount', 'wipe-node', 'kube-3', proofs, 2, 'montage dans le périmètre : ' + target)
+    mounts.write_text(text)
+    assert not log.exists() and (host / 'fixture-actions').read_text() == before
+    assert all((host / path).is_file() for path in ours + others)
+
+    (host / 'fixture-wiped').touch()
+    run(host, 'wipe', 'wipe-node', 'kube-3', proofs, 0, 'SEC65_NODE_WIPED')
+    assert log.read_text().splitlines()[1:] == ['STOP_CONTAINERD', 'REMOVE_PACKAGES', 'REMOVE_FILES', 'COMPLETE']
+    assert not any(os.path.lexists(host / path) for path in ours)
+    assert not any((host / path).exists() for path in ('etc/kubernetes', 'var/lib/kubelet', 'var/lib/containerd', 'etc/cni'))
+    assert all((host / path).read_text() == 'sentinel' for path in others)
+    assert (host / JOURNAL).is_file() and (host / 'var/lib/kube-sec65/attest.key').is_file()
+    run(host, 'wipe-replay', 'wipe-node', 'kube-3', proofs, 2, 'remise à nu déjà terminée')
+    out = run(host, 'prepare-after-wipe', 'prepare', 'kube-3', proofs, 0, 'SEC65_PREPARE_ALLOWED')
+    assert 'FIXTURE-PREPARE' in out
+
+    run(stopped_cp, 'wipe-interrupt', 'wipe-node', 'kube-1', proofs, 2, 'résultat inconnu')
+    for tag in ('wipe-node', 'prepare'):
+        run(stopped_cp, 'wipe-unfinished', tag, 'kube-1', proofs, 2, 'remise à nu inachevée')
 
 
 def recorded(temp, run):
@@ -474,9 +547,11 @@ def replay(temp, run, old, host):
     second(host, 'new-plan-over-old-journal', 'teardown-worker', 'kube-2', data, 2, 'journal existant')
     second(host, 'archive-wrong-plan', 'archive-campaign', 'kube-2', {}, 2, 'différente ou non terminée')
     assert not (state / 'archive').exists()
+    WORKER['write'](state / 'wipe.log', 'trace de remise à nu')
     second(host, 'archive', 'archive-campaign', 'kube-2', {}, 0, 'SEC65_CAMPAIGN_ARCHIVED', old)
     assert before == {name: (kept / name).read_bytes() for name in before}
     assert (kept / 'attest.key').stat().st_mode & 0o777 == 0o600 and not (state / 'attest.key').exists()
+    assert (kept / 'wipe.log').read_text() == 'trace de remise à nu' and not (state / 'wipe.log').exists()
     second(host, 'archive-replay', 'archive-campaign', 'kube-2', {}, 2, 'différente ou non terminée', old)
     # Interrupted between key and journal: the same command finishes the job.
     (kept / 'teardown.log').rename(state / 'teardown.log')

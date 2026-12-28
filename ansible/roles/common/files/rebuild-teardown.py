@@ -6,6 +6,7 @@ from hashlib import sha256
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess as sp
 import sys
@@ -14,6 +15,7 @@ import time
 STATE = '/var/lib/kube-sec65'
 KEY = STATE + '/attest.key'
 JOURNAL = STATE + '/teardown.log'
+WIPED = STATE + '/wipe.log'
 ARCHIVE = STATE + '/archive'
 DATA_PROOF = 'kube-1-donnees'
 KUBE = '/etc/kubernetes'
@@ -46,6 +48,18 @@ PUB_PREFIX = bytes.fromhex('302a300506032b6570032100')  # SubjectPublicKeyInfo E
 # v1.37.4 : mêmes codes relevés sur kube-1 (0, 2, 137, 0) avant le démontage réel.
 EXITS = {'kube-scheduler': (0, 143), 'kube-controller-manager': (0, 2, 143),
          'kube-apiserver': (0, 137, 143), 'etcd': (0,)}
+# wipe-node : listes fermées. Rien d'autre n'est retiré ; /run/calico (tmpfs) disparaît au redémarrage.
+RPM = '/usr/bin/rpm'
+WIPE_PACKAGES = ('kubeadm', 'kubelet', 'kubectl', 'cri-tools', 'kubernetes-cni', 'containerd', 'runc')
+WIPE_TREES = (KUBE, '/var/lib/kubelet', ETCD, '/etc/containerd', '/var/lib/containerd', '/run/containerd',
+              '/etc/cni', '/opt/cni', '/var/lib/cni', '/var/lib/calico', '/var/log/calico', '/var/log/pods',
+              '/var/log/containers')
+WIPE_FILES = ('/etc/yum.repos.d/kubernetes.repo', '/etc/pki/rpm-gpg/RPM-GPG-KEY-kubernetes',
+              '/etc/modules-load.d/k8s.conf', '/etc/sysctl.d/k8s.conf',
+              '/etc/sysconfig/kubelet', '/etc/sysconfig/kubelet.rpmsave',
+              '/usr/local/share/kube-infra/calico.yaml')
+WIPE_LINKS = tuple('/etc/systemd/system/' + name for name in (
+    'kubelet.service', 'multi-user.target.wants/kubelet.service', 'multi-user.target.wants/containerd.service'))
 BEGIN = 'BEGIN'
 COMPLETE = 'COMPLETE'
 
@@ -184,8 +198,10 @@ def topology(host, node, worker):
     return mounts
 
 
-def clean(host, worker):
-    need(not host.run(CRI + ('pods', '-q')) and not host.run(CRI + ('ps', '-a', '-q')), 'CRI non libéré')
+def clean(host, worker, runtime=True):
+    if runtime:
+        host.runtime()
+        need(not host.run(CRI + ('pods', '-q')) and not host.run(CRI + ('ps', '-a', '-q')), 'CRI non libéré')
     paths = worker['CONFIGS']
     for path in paths:
         host.expect_absent(path, 'file')
@@ -425,9 +441,55 @@ def archive(host, plan, name, worker, journal):
         os.rename(host.path(KEY), host.path(key))
         sync()
     need(host.entry(KEY, 'file') is None, 'clé déjà archivée et nouvelle clé présente')
+    if host.entry(WIPED, 'file') is not None:
+        os.rename(host.path(WIPED), host.path(target + '/wipe.log'))
     os.rename(host.path(JOURNAL), host.path(log))
     sync()
     return 'SEC65_CAMPAIGN_ARCHIVED'
+
+
+def wipe(host, plan, node, worker, journal):
+    """Back to a host without our packages, after a proven teardown. rpm -e never removes more than its arguments."""
+    def installed():
+        return [p for p in host.run((RPM, '-qa', '--qf', '%{NAME}\\n'), timeout=60).splitlines() if p in WIPE_PACKAGES]
+
+    unit(host, masked=True)
+    clean(host, worker)
+    present = {path: host.entry(path, kind) for kind, paths in (('dir', WIPE_TREES), ('file', WIPE_FILES))
+               for path in paths}
+    packages = installed()
+    need('containerd' in packages and 'kubelet' in packages, 'paquets attendus absents : état inconnu')
+    try:
+        host.run((RPM, '-e', '--test', *packages), timeout=60)
+    except sp.CalledProcessError as error:
+        others = sorted(set(re.findall(r'is needed by \(installed\) (\S+)', error.stderr or '')))
+        raise ValueError('paquet hors liste à retirer aussi : ' + (', '.join(others) or 'rpm --test en échec')) from None
+    before_deadline(plan, 300)
+    with journal.arm() as log:
+        log('STOP_CONTAINERD')
+        host.run((SYSTEMCTL, 'disable', '--now', 'containerd.service'), timeout=60)
+        need(host.unit('containerd.service', 'ActiveState')['ActiveState'] == 'inactive', 'containerd encore actif')
+        topology(host, node, worker)
+        log('REMOVE_PACKAGES')
+        host.run((RPM, '-e', *packages), timeout=120)
+        need(not installed(), 'paquet encore installé')
+        log('REMOVE_FILES')
+        for path in WIPE_TREES:
+            topology(host, node, worker)  # No mount may appear below a tree about to be removed.
+            found = host.entry(path, 'dir')
+            if found is not None:
+                need(present[path] is not None and found[:2] == present[path][:2], 'répertoire remplacé : ' + path)
+                shutil.rmtree(host.path(path))
+        for path in WIPE_FILES:
+            if host.entry(path, 'file') is not None:
+                host.path(path).unlink()
+        for path in WIPE_LINKS:
+            if host.path(path).is_symlink():
+                host.path(path).unlink()
+        host.run((SYSTEMCTL, 'daemon-reload'), timeout=30)
+        for name in (UNIT, 'containerd.service'):
+            need(host.unit(name, 'LoadState')['LoadState'] == 'not-found', 'unité encore présente : ' + name)
+    return 'SEC65_NODE_WIPED'
 
 
 def control(host, plan, ip, worker, cp, journal):
@@ -516,7 +578,7 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     need(name in names and type(receipts) is dict, 'cible ou preuves hors lab')
     is_cp = name == 'kube-1'
     kind = 'control-plane' if is_cp else 'worker'
-    need(action in ('teardown-' + kind, 'verify-teardown-' + kind, 'prepare', 'archive-campaign',
+    need(action in ('teardown-' + kind, 'verify-teardown-' + kind, 'prepare', 'archive-campaign', 'wipe-node',
                     *(('verify-data-control-plane',) if is_cp else ())), 'phase hors cible')
     journal = Journal(host.path(JOURNAL), host.owner, plan, name)
     if action == 'archive-campaign':
@@ -529,6 +591,8 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
          len({key_bytes(n['receipt_key']) for n in plan['nodes'].values()}) == 3, 'identifiants de campagne non admissibles')
     before_deadline(plan)
     worker['FENCES'] += (STATE, KUBE, '/etc/systemd/system/kubelet.service', cp['PENDING'])
+    if action == 'wipe-node':
+        worker['FENCES'] += WIPE_TREES + WIPE_FILES
     node = plan['nodes'][name]
     topology(host, node, worker)
     attrs = host.path(STATE).lstat()
@@ -538,9 +602,12 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     current = journal.read()
     ended = journal.ended(current)
     need(current is None or ended, 'journal existant : réconcilier sans relance')
+    wipe_journal = Journal(host.path(WIPED), host.owner, plan, name)
+    wiped = wipe_journal.read()
+    need(wiped is None or (ended and wipe_journal.ended(wiped)), 'remise à nu inachevée : réconcilier sans relance')
     need(not os.path.lexists(host.path(cp['PENDING'])) and not os.path.lexists(host.path(worker['PENDING'])),
          'ancienne tentative à réconcilier sans relance')
-    required = (names if action == 'prepare' else () if action == 'verify-data-control-plane'
+    required = (names if action in ('prepare', 'wipe-node') else () if action == 'verify-data-control-plane'
                 else names[:names.index(name)])
     for previous in required:
         need(previous in receipts, 'preuve manquante : ' + previous)
@@ -556,9 +623,17 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
         cluster_version(host, plan, ip, worker)
         protected(host, plan, ip)
         return 'SEC65_RECEIPT:' + sign(host, plan, name, 'DATA')
+    if action == 'wipe-node':
+        need(ended, 'remise à nu interdite sans démontage terminé')
+        need(wiped is None, 'remise à nu déjà terminée')
+        return wipe(host, plan, node, worker, wipe_journal)
     if action == 'prepare':
         need(ended, 'préparation interdite sans journal terminé')
-        host.runtime()
+        # Wiped host: no crictl nor kubelet until this very phase installs them.
+        if wiped is not None and host.unit(UNIT, 'LoadState')['LoadState'] == 'not-found':
+            clean(host, worker, runtime=False)
+            topology(host, node, worker)
+            return 'SEC65_PREPARE_ALLOWED'
         clean(host, worker)
         topology(host, node, worker)
         values = host.unit(UNIT, 'LoadState', 'ActiveState', 'MainPID')
@@ -574,7 +649,6 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
     if action.startswith('verify-'):
         need(ended, 'worker non prêt ou démontage non terminé')
         unit(host, masked=True)
-        host.runtime()
         clean(host, worker)
         topology(host, node, worker)
         return 'SEC65_RECEIPT:' + sign(host, plan, name)
@@ -603,7 +677,6 @@ def execute(host, action, name, plan, receipts, ip, worker, cp):
             need(worker['execute'](host, action, name, plan, api), 'nettoyage worker non démontré')
             topology(host, node, worker)
             mask(host)
-            host.runtime()
             clean(host, worker)
     return 'SEC65_TEARDOWN_COMPLETE'
 

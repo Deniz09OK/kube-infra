@@ -7,7 +7,7 @@
   vars:
     sec65_transition_phases: [teardown-worker, verify-teardown-worker, preflight-teardown-control-plane,
                               teardown-control-plane, verify-teardown-control-plane,
-                              verify-data-control-plane, archive-campaign]
+                              verify-data-control-plane, archive-campaign, wipe-node]
   pre_tasks:
     - name: Exiger une phase explicite et un seul nœud local
       ansible.builtin.import_tasks: ../roles/common/tasks/phase.yml
@@ -77,7 +77,11 @@
   tasks:
     - name: Vérifier que la préparation est autorisée
       ansible.builtin.import_tasks: ../roles/common/tasks/prepare-state.yml
-      tags: prepare
+      tags: [prepare, enable-forwarding]
+
+    - name: Activer le routage IPv4 d'une VM vierge ou remise à nu
+      ansible.builtin.import_tasks: ../roles/prerequisites/tasks/forwarding.yml
+      tags: [never, enable-forwarding]
 
     - name: Relever un éventuel journal de démontage avant prepare
       become: true
@@ -136,7 +140,7 @@
     - name: Appliquer ou vérifier le démontage séquentiel SEC-65
       ansible.builtin.import_tasks: ../roles/common/tasks/rebuild-teardown.yml
       tags: [never, teardown-worker, verify-teardown-worker, teardown-control-plane, verify-teardown-control-plane,
-             verify-data-control-plane, archive-campaign]
+             verify-data-control-plane, archive-campaign, wipe-node]
 
     - name: Contrôler la disposition locale kube-1 sans démontage
       ansible.builtin.import_tasks: ../roles/control_plane/tasks/teardown_preflight.yml

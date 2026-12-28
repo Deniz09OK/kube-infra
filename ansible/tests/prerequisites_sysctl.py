@@ -33,7 +33,7 @@ fault = os.environ['FIXTURE_FAULT']
 if flag == '-n' and value in (*bridge, forward):
     print('0' if fault == 'second-host' and os.environ['FIXTURE_HOST'] == 'fixture-worker' else state[value])
     sys.exit(9 if fault == 'read-error' and value == forward else 0)
-if flag == '-w' and value.endswith('=1') and value[:-2] in bridge:
+if flag == '-w' and value.endswith('=1') and value[:-2] in (*bridge, forward):
     if fault != 'bridge-drift':
         state[value[:-2]] = '1'
 elif flag == 'step':
@@ -90,6 +90,11 @@ class PrepareSysctl(unittest.TestCase):
                         'ansible.builtin.set_fact': {'sec65_transaction': {'stat': {'exists': False}}},
                     })
             save(site, [play])
+            conf = root / 'k8s.conf'
+            forwarding = repo / 'roles/prerequisites/tasks/forwarding.yml'
+            text = forwarding.read_text()
+            self.assertEqual((text.count('/etc/sysctl.d/k8s.conf'), text.count('  become: true\n')), (1, 2))
+            forwarding.write_text(text.replace('/etc/sysctl.d/k8s.conf', str(conf)).replace('  become: true\n', ''))
             steps = []
             for role in ('prerequisites', 'containerd', 'kubernetes'):
                 role_dir = repo / 'roles' / role
@@ -127,9 +132,9 @@ class PrepareSysctl(unittest.TestCase):
             prerequisite = [[cp, 'step', step] for step in steps if step.startswith('prerequisites/')]
             runtime = [[cp, 'step', step] for step in steps if not step.startswith('prerequisites/')]
 
-            def run(label, rc, calls, *, fault='', limit=cp, expected_changed=None):
+            def run(label, rc, calls, *, fault='', limit=cp, expected_changed=None, tag='prepare', extra=()):
                 log.write_text('')
-                argv = [ansible, '-i', str(inventory), str(site), '--tags', 'prepare',
+                argv = [ansible, '-i', str(inventory), str(site), '--tags', tag, *extra,
                         '-e', f'fixture_fault={fault}', '-e', 'kube_api_private_ip=10.77.0.10']
                 if limit:
                     argv += ['--limit', limit]
@@ -154,6 +159,19 @@ class PrepareSysctl(unittest.TestCase):
                 before = state.read_bytes()
                 run(label, 2, forward_read, fault=fault, expected_changed=0)
                 self.assertEqual(state.read_bytes(), before)
+            # Phase séparée : seule autorisée à activer le routage, et jamais sur un hôte qui porte un cluster.
+            routing = dict(tag='enable-forwarding')
+            set_state('0')
+            run('forwarding refused over a cluster', 2, [], expected_changed=0,
+                extra=('-e', '{"kube_existing_paths": ["/etc/kubernetes/kubelet.conf"]}'), **routing)
+            self.assertFalse(conf.exists())
+            run('forwarding enabled', 0, [*forward_read, [cp, '-w', f'{FORWARD}=1']], expected_changed=2, **routing)
+            self.assertIn('net.ipv4.ip_forward                 = 1', conf.read_text())
+            run('forwarding replay', 0, forward_read, expected_changed=0, **routing)
+            conf.write_text('# politique existante\n')
+            run('forwarding keeps an existing file', 0, forward_read, expected_changed=0, **routing)
+            self.assertEqual(conf.read_text(), '# politique existante\n')
+
             set_state()
             run('multi-host rejected by site', 2, [], limit=None, expected_changed=0)
             run('active swap without fstab mutation', 2, forward_read, fault='swap', expected_changed=0)
