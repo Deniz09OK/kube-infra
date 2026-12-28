@@ -7,13 +7,22 @@
       overlay
       br_netfilter
 
-- name: Charger immédiatement les modules noyau
-  community.general.modprobe:
-    name: "{{ item }}"
-    state: present
+- name: Regarder quels modules noyau sont déjà chargés
+  ansible.builtin.stat:
+    path: "/sys/module/{{ item }}"
   loop:
     - overlay
     - br_netfilter
+  register: kube_modules
+
+- name: Charger immédiatement les modules noyau absents
+  ansible.builtin.command:
+    argv: [modprobe, "{{ item.item }}"]
+  loop: "{{ kube_modules.results }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when: not item.stat.exists
+  changed_when: true
 
 # Ne pas remplacer un fichier sysctl existant ni rejouer la politique de l'hôte.
 - name: Lire seulement les deux sysctl bridge après chargement du module

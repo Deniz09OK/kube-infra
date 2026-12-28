@@ -50,6 +50,7 @@ CASES = [
     ('issue-with-noexecute', 'join-token', 'taint-noexecute', 'Le taint du control plane diverge'),
     ('resume-calico-and-taint', 'control-plane', 'calico-missing', None),
     ('resume-already-converged', 'control-plane', '', None),
+    ('resume-calico-diff-error', 'control-plane', 'calico-diff-error', 'Comparer Calico au cluster'),
     ('resume-restricted-add', 'control-plane', 'taint-absent', None),
     ('resume-restricted-replace', 'control-plane', 'taint-noexecute', None),
     ('resume-restricted-cleanup', 'control-plane', 'taint-mixed', None),
@@ -129,7 +130,7 @@ def run(case, root, bin_dir, ansible, port):
         'kube_api_private_ip': PLAN, 'kube_api_public_san': '192.0.2.20', 'kube_existing_paths': existing, 'kube_gate_retry_delay': 0,
         'kube_cri_socket': 'unix:///run/wrong.sock' if fault == 'wrong-socket' else 'unix:///run/containerd/containerd.sock',
         'kube_discovery_ca_hash': 'invalid' if fault == 'bad-ca' else 'sha256:' + 'a' * 64,
-        'calico_manifest_url': manifest.as_uri(),
+        'calico_manifest_url': manifest.as_uri(), 'calico_manifest_path': str(tmp / 'share/calico.yaml'),
         'calico_manifest_checksum': 'sha256:' + ('0' * 64 if fault == 'calico-bad-checksum' else sha256(manifest.read_bytes()).hexdigest()),
         'kube_control_plane_allow_workloads': fault not in ('taint-absent', 'taint-noexecute', 'taint-mixed'),
         'fixture_token': str(token), 'fixture_tmpdir': str(tmp), 'fixture_port': port,
@@ -160,17 +161,23 @@ def run(case, root, bin_dir, ansible, port):
 
     expected_rc = 2 if error else 0
     prove(result.returncode == expected_rc and (not error or error in result.stdout), f'attendu rc={expected_rc}: {error}')
-    prove(not list(tmp.glob('kube-sec65-calico-*')), 'manifeste temporaire nettoyé même en échec')
+    if fault == 'calico-bad-checksum':
+        prove(not (tmp / 'share/calico.yaml').exists(), 'manifeste non conforme jamais conservé')
     if fault == 'calico-template-init-drift':
         prove(any('daemonset/calico-node' in c for c in calls) and not any('pods' in c for c in calls),
               'template refusé avant toute attente de pod, même si le pod local est sain')
     if label == 'issue-gated':
         prove((tmp / 'issue-gate-reached').is_file() and len(mutations) == 1 and mutations[-1][0] == 'kubeadm', 'frontière du jeton')
-    elif (label.startswith('resume-') and fault != 'san-missing') or label == 'verify-taint-after-write':
-        prove((tmp / 'calico-applied').is_file(), 'reprise Calico')
-        expect_taint = label != 'resume-already-converged'
-        prove(len(mutations) == (2 if expect_taint else 1) and sum('taint' in call for call in mutations) == expect_taint,
+    elif (label.startswith('resume-') and fault not in ('san-missing', 'calico-diff-error')) or label == 'verify-taint-after-write':
+        converged = label == 'resume-already-converged'
+        prove((tmp / 'calico-applied').is_file() != converged, 'Calico appliqué seulement en cas d\'écart')
+        prove(len(mutations) == (0 if converged else 2) and sum('taint' in call for call in mutations) == (not converged),
               'reprise du taint sans nouveau init ni jeton')
+        if converged:
+            # Le premier passage dépose le manifeste épinglé ; le second ne doit plus rien changer.
+            again = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100, check=False)
+            prove(again.returncode == 0 and ' changed=0 ' in again.stdout, f'second passage : {again.stdout}')
+            print(f'{label} (second passage): rc=0, changed=0', flush=True)
         prove((tmp / 'taint-removed').exists() == (label == 'resume-calico-and-taint'), 'preuve du taint')
         if label.startswith('resume-restricted-'):
             write = mutations[1]
@@ -185,7 +192,8 @@ def run(case, root, bin_dir, ansible, port):
             call_log.unlink()
             replay = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=100, check=False)
             replay_calls = [json.loads(line) for line in call_log.read_text().splitlines()]
-            prove(replay.returncode == 0 and not any(set(c) & {'taint', 'init', 'create'} for c in replay_calls)
+            prove(replay.returncode == 0 and ' changed=0 ' in replay.stdout
+                  and not any(set(c) & {'apply', 'taint', 'init', 'create'} for c in replay_calls)
                   and (tmp / 'taints.json').read_text() == state,
                   f'replay sans écriture de taint, init ni jeton\n{replay.stdout}')
             print(f'{label} (replay): rc={replay.returncode}, aucune écriture de taint', flush=True)

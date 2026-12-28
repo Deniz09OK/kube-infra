@@ -1,11 +1,19 @@
 ---
+# Un containerd présent est contrôlé puis réutilisé, jamais mis à jour ici.
+- name: Constater la présence du paquet containerd
+  ansible.builtin.command:
+    argv: [rpm, -q, containerd]
+  register: containerd_rpm
+  changed_when: false
+  failed_when: containerd_rpm.rc not in [0, 1]
+
 - name: Installer containerd 2.x depuis les dépôts Amazon Linux 2023 déjà approuvés
   ansible.builtin.dnf:
     name: ['containerd >= 2.0', 'containerd < 3.0']
     state: present
     disable_gpg_check: false
     install_weak_deps: false
-  when: not sec65_transaction.stat.exists
+  when: containerd_rpm.rc == 1
   notify: Redémarrer containerd
 
 # Amont : « containerd <module> v2.x.y <commit> » ; paquet AL2023 : « containerd <module>/v2 2.x.y+unknown ».

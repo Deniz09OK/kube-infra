@@ -53,9 +53,14 @@ def kubectl():
                   kube_system + ['get', 'deployment/coredns'],
                   kube_system + ['get', 'daemonset/kube-proxy']):
         require(fault != 'init-interrupted')
+    elif argv[:2] == ['diff', '--server-side']:
+        require(argv[2:] == ['-f', str(root / 'share/calico.yaml')])
+        if fault == 'calico-diff-error':
+            sys.exit(2)
+        sys.exit(0 if (root / 'calico-applied').exists() or fault == '' else 1)
     elif argv[:3] == ['apply', '--server-side', '-f']:
         manifest = Path(argv[3])
-        require(manifest.parent == root and manifest.read_bytes() == source.read_bytes())
+        require(manifest == root / 'share/calico.yaml' and manifest.read_bytes() == source.read_bytes())
         (root / 'calico-applied').touch()
         print('serverside-applied')
     elif argv == kube_system + ['get', ds, '-o', 'json']:
