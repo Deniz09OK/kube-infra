@@ -4,6 +4,8 @@
     name: ['containerd >= 2.0', 'containerd < 3.0']
     state: present
     disable_gpg_check: false
+    install_weak_deps: false
+  when: not sec65_transaction.stat.exists
   notify: Redémarrer containerd
 
 - name: Contrôler que le binaire installé utilise le schéma containerd 2.x

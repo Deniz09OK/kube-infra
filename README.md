@@ -6,7 +6,7 @@ Repo GitOps **infra** du projet Epitech "KUBE — Sailing through the Clouds" (e
 
 ## Contenu
 
-- Provisioning Ansible (teardown/rebuild complet du cluster)
+- Provisioning Ansible : rebuild sur hôtes vierges ou [démontage contrôlé du lab SEC-65](./docs/SEC-65-cutover.md)
 - Traefik (Ingress), ArgoCD (GitOps), Headlamp (dashboard)
 - VictoriaMetrics (monitoring) + Loki/Grafana Alloy (logging)
 - Keycloak + dex (OIDC), RBAC, Sealed Secrets, ValidatingAdmissionPolicy

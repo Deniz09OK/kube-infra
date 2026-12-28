@@ -1,0 +1,51 @@
+---
+- name: Exiger l'inventaire exact du lab et le plan ancien
+  ansible.builtin.assert:
+    that:
+      - groups.k8s_cluster | sort == ['kube-1', 'kube-2', 'kube-3']
+      - groups.control_plane == ['kube-1']
+      - groups.workers | sort == ['kube-2', 'kube-3']
+      - groups.k8s_cluster | map('extract', hostvars, 'kube_node_private_ip') | unique | length == 3
+      - sec65_old_lab is defined
+      - sec65_old_lab.nodes[inventory_hostname].private_ip == kube_node_private_ip
+  when: (ansible_run_tags[0] != 'prepare') or sec65_transaction.stat.exists
+
+- name: Appliquer l'unique transition SEC-65 ou émettre sa preuve
+  become: true
+  no_log: true
+  ansible.builtin.command:
+    expand_argument_vars: false
+    argv:
+      - /usr/bin/python3
+      - -I
+      - -c
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/common/files/rebuild-teardown.py') }}"
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/workers/files/teardown-worker.py') }}"
+      - "{{ lookup('ansible.builtin.file', playbook_dir ~ '/../roles/control_plane/files/teardown-preflight.py') }}"
+      - "{{ ansible_run_tags[0] }}"
+      - "{{ inventory_hostname }}"
+      - "{{ sec65_old_lab | to_json }}"
+      - "{{ sec65_worker_receipts | default({}) | to_json }}"
+      - "{{ kube_api_private_ip }}"
+  register: sec65_result
+  when: (ansible_run_tags[0] != 'prepare') or sec65_transaction.stat.exists
+  changed_when: sec65_result.stdout | default('') in ['SEC65_TEARDOWN_COMPLETE', 'SEC65_PREPARE_UNMASKED']
+  failed_when: false
+
+- name: Exiger un résultat exact ou stopper sans relance
+  when: (ansible_run_tags[0] != 'prepare') or sec65_transaction.stat.exists
+  vars:
+    result: "{{ sec65_result.stdout | default('') }}"
+    diagnostic: "{{ sec65_result.stderr | default('') }}"
+  ansible.builtin.assert:
+    that:
+      - sec65_result.rc | default(-1) == 0
+      - >-
+        (ansible_run_tags[0].startswith('verify-') and result is match('^SEC65_RECEIPT:[A-Za-z0-9+/]{86}==$')) or
+        (ansible_run_tags[0].startswith('teardown-') and result == 'SEC65_TEARDOWN_COMPLETE') or
+        (ansible_run_tags[0] == 'prepare' and result in ['SEC65_PREPARE_ALLOWED', 'SEC65_PREPARE_UNMASKED'])
+    success_msg: "{{ result }}"
+    fail_msg: >-
+      SEC-65 rc={{ sec65_result.rc | default(-1) }} :
+      {{ diagnostic if diagnostic is match('^SEC65 REFUS : [^\r\n]+$') else
+         'résultat inconnu : vérifier le processus distant et le journal local ; aucune relance automatique' }}

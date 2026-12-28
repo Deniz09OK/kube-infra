@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Exercise the teardown tags in a private network namespace, without sudo or host writes."""
+
+import base64
+import json
+import os
+from pathlib import Path
+import runpy
+import shutil
+import signal
+import subprocess as sp
+import sys
+import tempfile
+
+ANSIBLE = Path(__file__).resolve().parents[1]
+TASK = Path('roles/common/tasks/rebuild-teardown.yml')
+SOURCE = Path('roles/common/files/rebuild-teardown.py')
+CP = runpy.run_path(str(ANSIBLE / 'tests/teardown_control_plane_preflight.py'))
+WORKER = runpy.run_path(str(ANSIBLE / 'tests/teardown_worker.py'))
+IP = CP['IP']
+JOURNAL = 'var/lib/kube-sec65/teardown.log'
+PREFIX = ('  become: true\n  no_log: true\n  ansible.builtin.command:\n'
+          '    expand_argument_vars: false\n    argv:\n      - /usr/bin/python3\n      - -I\n      - -c\n')
+
+
+def command(*args):
+    return sp.check_output(args, stderr=sp.PIPE)
+
+
+def make_plan(root):
+    plan = WORKER['plan'](root)
+    plan['run_id'] = 'd0000000-0000-0000-0000-000000000001'
+    for node, ip in zip(plan['nodes'].values(), (IP, '10.0.0.212', '10.0.0.213')):
+        node['private_ip'] = ip
+        os_key = root / node['uuid']
+        command('/usr/bin/openssl', 'genpkey', '-algorithm', 'ED25519', '-out', str(os_key))
+        der = command('/usr/bin/openssl', 'pkey', '-in', str(os_key), '-pubout', '-outform', 'DER')
+        node['receipt_key'] = base64.b64encode(der).decode()
+    return plan
+
+
+def place_key(root, control, plan, node):
+    location = root / 'var/lib/kube-sec65'
+    location.mkdir(mode=0o700, parents=True)
+    shutil.copyfile(control / plan['nodes'][node]['uuid'], location / 'attest.key')
+    (location / 'attest.key').chmod(0o600)
+
+
+def proof(output):
+    import re
+    matches = re.findall(r'SEC65_RECEIPT:[A-Za-z0-9+/=]+', output)
+    assert len(matches) == 1, output
+    return matches[0].split(':')[1]
+
+
+def transport(case, root, source, worker_source, cp_source, tag, node, raw, proofs, ip):
+    assert source == (ANSIBLE / SOURCE).read_text().rstrip()
+    assert worker_source == (ANSIBLE / WORKER['SCRIPT']).read_text().rstrip()
+    assert cp_source == (ANSIBLE / CP['CP']).read_text().rstrip()
+    assert ip == IP
+    ns = {'__name__': 'fixture'}
+    exec(compile(source, str(SOURCE), 'exec'), ns)
+    worker = ns['load'](worker_source, 'worker')
+    cp = ns['load'](cp_source, 'preflight')
+    base = ns['host_class'](worker, cp)
+    plan = json.loads(raw)
+    cp_action = node == 'kube-1'
+    cri = ns['CRI']
+    names = ns['STATIC']
+    keys = [str(n) * 64 for n in range(1, 9)]
+    pod_ids, container_ids = dict(zip(names, keys[:4])), dict(zip(names, keys[4:]))
+    pod_uids = {n: ident[:32] for n, ident in pod_ids.items()}
+    events = root / 'fixture-actions'
+    phase = root / 'etc/systemd/system/kubelet.service'
+
+    class Double(base):
+        def unit(self, name, *properties):
+            assert name == ns['UNIT'], name
+            loaded = 'masked' if phase.is_symlink() else 'loaded'
+            active = not phase.is_symlink() and not (root / 'fixture-stopped').exists()
+            values = dict.fromkeys(ns['PROPS'], '') | {
+                'LoadState': loaded, 'ActiveState': 'active' if active else 'inactive',
+                'SubState': 'running' if active else 'dead', 'MainPID': '260' if active else '0',
+                'ControlPID': '0', 'FragmentPath': '/usr/lib/systemd/system/kubelet.service',
+            }
+            return {key: values[key] for key in properties}
+
+        def runtime(self):
+            return 320
+
+        def alter(self, args):
+            assert (root / JOURNAL).read_text().startswith('BEGIN '), args
+            with events.open('a') as log:
+                log.write(' '.join(args) + '\n')
+
+        def run(self, args, timeout=8):
+            assert isinstance(args, tuple)
+            if args[0] == ns['SYSTEMCTL']:
+                self.alter(args)
+                if args[1:] == ('stop', ns['UNIT']):
+                    assert not cp_action or (root / 'var/lib/etcd/member/snap/db').exists()
+                    (root / 'fixture-stopped').touch()
+                    if case == 'interrupt':
+                        os.kill(os.getpid(), signal.SIGTERM)
+                elif args[1:] == ('mask', ns['UNIT']):
+                    phase.parent.mkdir(parents=True, exist_ok=True)
+                    phase.symlink_to('/dev/null')
+                elif args[1:] == ('unmask', ns['UNIT']):
+                    phase.unlink()
+                else:
+                    raise AssertionError(args)
+                return ''
+            if args == ('/usr/bin/kubeadm', 'version', '-o', 'short'):
+                return 'v1.30.14\n'
+            if args == worker['WORKER_CONFIG'] and not cp_action:
+                return f'https://{ip}:6443\nsystem:node:{plan["nodes"][node]["kubelet_name"]}'
+            if args == worker['CLEANUP']:
+                assert timeout == 60
+                self.alter(args)
+                assert not cp_action
+                for item in ('etc/kubernetes/pki', 'etc/kubernetes/manifests', 'var/lib/kubelet'):
+                    path = root / item
+                    if path.exists():
+                        shutil.rmtree(path)
+                return (root / 'etc/kubernetes/kubelet.conf').unlink(missing_ok=True) or ''
+            assert args[:len(cri)] == cri, args
+            op = args[len(cri):]
+            removed = set(events.read_text().splitlines()) if events.exists() else set()
+            if op in (('pods', '-q'), ('ps', '-a', '-q')):
+                if not cp_action:
+                    return 'other-workload\n' if case == 'worker-still-busy' else ''
+                op_name, ids = ('rmp', pod_ids) if op[0] == 'pods' else ('rm', container_ids)
+                return '\n'.join(i for i in ids.values() if ' '.join(cri + (op_name, i)) not in removed)
+            assert cp_action, args
+            meta = {n: {'name': f'{n}-{plan["nodes"][node]["kubelet_name"]}', 'namespace': 'kube-system', 'uid': pod_uids[n]}
+                    for n in names}
+            if op == ('pods', '-o', 'json'):
+                data = {'items': [{'metadata': meta[n], 'id': pod_ids[n]} for n in names]}
+            elif op == ('ps', '-a', '-o', 'json'):
+                data = {'containers': [{'metadata': {'name': n}, 'id': container_ids[n], 'podSandboxId': pod_ids[n],
+                                        'state': 'CONTAINER_RUNNING'} for n in names]}
+            elif op[:3] == ('inspectp', '-o', 'json'):
+                n = next(n for n in names if pod_ids[n] == op[3])
+                state = 'SANDBOX_NOTREADY' if ' '.join(cri + ('stopp', op[3])) in removed else 'SANDBOX_READY'
+                data = {'status': {'id': op[3], 'metadata': meta[n], 'state': state,
+                                   'annotations': {'kubernetes.io/config.source': 'file'},
+                                   'linux': {'namespaces': {'options': {'network': 'NODE'}}}}}
+            elif op[:3] == ('inspect', '-o', 'json'):
+                n = next(n for n, i in container_ids.items() if op[3] == i)
+                state = 'CONTAINER_EXITED' if ' '.join(cri + ('stop', '-t', '10', op[3])) in removed else 'CONTAINER_RUNNING'
+                data = {'status': {'id': op[3], 'metadata': {'name': n}, 'annotations': {},
+                                   'state': state, 'exitCode': 137 if case == 'uncertain-etcd-stop' and n == 'etcd' else 0,
+                                   'labels': {'io.kubernetes.pod.uid': pod_uids[n]}, 'mounts': [
+                                       {'containerPath': '/dev/termination-log',
+                                        'hostPath': f'/var/lib/kubelet/pods/{pod_uids[n]}/containers/{n}/113355aa'}]},
+                        'info': {'pid': 412 if n == 'etcd' else 425}}
+            elif op[:2] == ('exec', container_ids['etcd']):
+                assert op[2:-2] == ns['ETCDCTL'], op
+                header = {'cluster_id': 123, 'member_id': 678}
+                member = {'ID': 678, 'name': plan['nodes'][node]['kubelet_name'],
+                          'clientURLs': [f'https://{ip}:2379'], 'peerURLs': [f'https://{ip}:2380']}
+                if op[-2:] == ('member', 'list'):
+                    data = {'header': header, 'members': [member] * (2 if case == 'multi-member' else 1)}
+                else:
+                    assert op[-2:] == ('endpoint', 'status'), op
+                    data = [{'Endpoint': 'https://127.0.0.1:2379', 'Status': {'header': header, 'leader': 678}}]
+            else:
+                assert (root / 'fixture-stopped').exists() and phase.is_symlink() and (root / 'var/lib/etcd/member/snap/db').is_file(), op
+                actions = [('stop', '-t', '10', container_ids[n]) for n in names]
+                actions = [step for a, n in zip(actions, names)
+                           for step in (a, ('rm', a[-1]), ('stopp', pod_ids[n]), ('rmp', pod_ids[n]))]
+                assert op == actions[sum(line.startswith(' '.join(cri)) for line in removed)], op
+                self.alter(args)
+                if op[0] == 'stop' and op[-1] in (container_ids['kube-apiserver'], container_ids['etcd']):
+                    shutil.rmtree(root / 'proc' / ('425' if op[-1] == container_ids['kube-apiserver'] else '412'))
+                    if op[-1] == container_ids['etcd']:
+                        (root / 'proc/net/tcp').write_text('head\n')
+                return ''
+            return json.dumps(data)
+
+    if case == 'interrupt-after-cut':
+        remove = ns['member_entries']
+
+        def partial(host, cp, expected=None, check_mounts=None):
+            if expected is not None:
+                def stop_after_first_unlink():
+                    check_mounts()
+                    if not (root / 'var/lib/etcd/member/snap/db').exists():
+                        os.kill(os.getpid(), signal.SIGTERM)
+                return remove(host, cp, expected, stop_after_first_unlink)
+            return remove(host, cp)
+
+        ns['member_entries'] = partial
+
+    try:
+        print(ns['execute'](Double(root, os.getuid()), tag, node, plan, json.loads(proofs), ip, worker, cp))
+    except (ValueError, KeyError, TypeError, OSError, sp.SubprocessError) as error:
+        message = str(error) if type(error) is ValueError and not hasattr(error, 'doc') else type(error).__name__
+        sys.exit('SEC65 REFUS : ' + message.replace('\r', ' ').replace('\n', ' '))
+
+
+def exercise():
+    assert os.geteuid() != 0, 'test only as non-root'
+    current_net = os.readlink('/proc/self/ns/net')
+    if 'SEC65_TEST_PARENT_NET' not in os.environ:
+        os.execvpe('unshare', ['unshare', '--user', '--map-current-user', '--net', sys.executable, __file__],
+                   dict(os.environ, SEC65_TEST_PARENT_NET=current_net))
+    assert current_net != os.environ['SEC65_TEST_PARENT_NET'], 'test requires a private network namespace'
+    with tempfile.TemporaryDirectory(prefix='rebuild.') as temp:
+        temp = Path(temp).resolve()
+        safe = temp / 'ansible'
+        shutil.copytree(ANSIBLE, safe)
+        plan = make_plan(temp)
+        fake = temp / 'bin'
+        fake.mkdir()
+        for binary in ('sudo', 'kubeadm', 'kubectl', 'crictl', 'etcdctl', 'mount', 'umount', 'systemctl', 'sysctl'):
+            p = fake / binary
+            p.write_text('#!/bin/sh\nexit 93\n')
+            p.chmod(0o700)
+        env = dict(os.environ, ANSIBLE_CONFIG=str(safe / 'ansible.cfg'), ANSIBLE_NOCOLOR='1', KUBECONFIG='/dev/null',
+                   ANSIBLE_DISPLAY_SKIPPED_HOSTS='false', PATH=f'{fake}:{os.environ["PATH"]}')
+        variables = temp / 'vars.json'
+
+        def run(root, case, tag, node, inputs, rc, msg):
+            old = (ANSIBLE / TASK).read_text()
+            assert old.count(PREFIX) == 1
+            new = PREFIX.replace('  become: true\n', '').replace('      - /usr/bin/python3\n', f'      - {sys.executable}\n')
+            new = new.replace('      - -c\n', f'      - {__file__}\n      - --double\n      - {case}\n      - {root}\n')
+            (safe / TASK).write_text(old.replace(PREFIX, new))
+            if tag == 'prepare':
+                # Fenced target probes; retain imports, guards, exact argv and their real order.
+                site = (ANSIBLE / 'playbooks/site.yml').read_text()
+                site = site.replace('      become: true\n      ansible.builtin.stat:', '      become: false\n      ansible.builtin.stat:')
+                site = site.replace('      become: true\n      tags: prepare', '      become: false\n      tags: prepare')
+                site = site.replace('        - /', f'        - {root}/')
+                site = site.replace('path: /var/lib/kube-sec65', f'path: {root}/var/lib/kube-sec65')
+                (safe / 'playbooks/site.yml').write_text(site)
+                for role in ('prerequisites', 'containerd', 'kubernetes'):
+                    (safe / f'roles/{role}/tasks/main.yml').write_text('---\n- ansible.builtin.debug: {msg: FIXTURE-PREPARE}\n')
+                (fake / 'sysctl').write_text('#!/bin/sh\n[ "$1" = -n ] || exit 93\nprintf "1\\n"\n')
+            values = {'sec65_old_lab': plan, 'sec65_worker_receipts': inputs,
+                      'ansible_facts': {'distribution': 'Amazon', 'distribution_major_version': '2023',
+                                        'architecture': 'aarch64', 'user_id': 'ec2-user', 'swaptotal_mb': 0,
+                                        'all_ipv4_addresses': [IP, '10.0.0.212', '10.0.0.213']}}
+            variables.write_text(json.dumps(values))
+            cmd = ['ansible-playbook', str(safe / 'playbooks/site.yml'), '--limit', node, '--tags', tag, '-e', f'@{variables}']
+            got = sp.run(cmd, env=env, text=True, capture_output=True, timeout=40)
+            assert got.returncode == rc and msg in got.stdout, case + '\n' + got.stdout + got.stderr
+            print(f'{case}: ansible_rc={got.returncode}, expected={msg}', flush=True)
+            for path in ('mnt/efs/owned', 'etc/cni/net.d/keep', 'var/lib/containerd/keep', 'etc/amazon/ssm/keep'):
+                assert (root / path).read_text() == 'sentinel', (case, path)
+            return got.stdout
+
+        roots = {}
+        for node in ('kube-2', 'kube-3'):
+            root = temp / node
+            root.mkdir()
+            f = WORKER['Fixture'](root, node, (ANSIBLE / WORKER['SCRIPT']).read_text())
+            f.close()
+            roots[node] = root
+            place_key(root, temp, plan, node)
+        first = roots['kube-2']
+        second = roots['kube-3']
+        incomplete = run(first, 'incomplete', 'verify-teardown-worker', 'kube-2', {}, 2, 'worker non prêt')
+        assert 'SEC65_RECEIPT:' not in incomplete
+        run(first, 'worker-still-busy', 'teardown-worker', 'kube-2', {}, 2, 'libération kubelet/CRI/CNI non prouvée')
+        assert not (first / JOURNAL).exists() and not (first / 'fixture-actions').exists()
+        run(second, 'out-of-order', 'teardown-worker', 'kube-3', {}, 2, 'preuve manquante : kube-2')
+        run(first, 'worker-cleanup', 'teardown-worker', 'kube-2', {}, 0, 'SEC65_TEARDOWN_COMPLETE')
+        one = proof(run(first, 'worker-verify', 'verify-teardown-worker', 'kube-2', {}, 0, 'SEC65_RECEIPT:'))
+        run(second, 'worker-cleanup', 'teardown-worker', 'kube-3', {'kube-2': one}, 0, 'SEC65_TEARDOWN_COMPLETE')
+        two = proof(run(second, 'worker-verify', 'verify-teardown-worker', 'kube-3', {'kube-2': one}, 0, 'SEC65_RECEIPT:'))
+        valid = {'kube-2': one, 'kube-3': two}
+        for case, inputs, message in (
+                ('worker-incomplete', {'kube-2': one}, 'preuve manquante : kube-3'),
+                ('forged-worker', {'kube-2': one, 'kube-3': one}, 'signature invalide'),
+                ('wrong-vm', valid, 'VM, boot ou support différent'),
+                ('external-etcd', valid, 'etcd externe ou API hors lab'),
+                ('multi-member', valid, 'membre etcd unique non attesté'),
+                ('mount', valid, 'montage dans le périmètre'),
+                ('uncertain-etcd-stop', valid, 'résultat inconnu'),
+                ('interrupt', valid, 'résultat inconnu'),
+                ('interrupt-after-cut', valid, 'résultat inconnu'),
+                ('success', valid, 'SEC65_TEARDOWN_COMPLETE')):
+            root = temp / case
+            CP['make'](root, case)
+            CP['write'](root / 'var/lib/etcd/member/wal/0000000000000000-0000000000000000.wal', 'wal')
+            CP['write'](root / 'proc/412/environ', 'PATH=/usr/bin\0')
+            cli = root / 'proc/412/cmdline'
+            cli.write_text(cli.read_text() + '--client-cert-auth=true\0--cert-file=/etc/kubernetes/pki/etcd/server.crt\0'
+                           '--key-file=/etc/kubernetes/pki/etcd/server.key\0--trusted-ca-file=/etc/kubernetes/pki/etcd/ca.crt\0')
+            (root / 'proc/412/fd').mkdir()
+            (root / 'proc/412/fd/8').symlink_to('socket:[12345]')
+            CP['write'](root / 'proc/net/tcp', 'head\n 0: 0100007F:094B 00000000:0000 0A 0:0 00:0 0 0 0 12345\n')
+            CP['write'](root / 'proc/net/tcp6', 'head\n')
+            for n, label in enumerate(('kube-scheduler', 'kube-controller-manager', 'kube-apiserver', 'etcd'), 1):
+                CP['write'](root / f'var/lib/kubelet/pods/{str(n) * 32}/containers/{label}/113355aa', '')
+            place_key(root, temp, plan, 'kube-1')
+            if case != 'success':
+                run(root, case, 'teardown-control-plane', 'kube-1', inputs, 2, message)
+                assert (root / 'var/lib/etcd/member/snap/db').is_file() == (case != 'interrupt-after-cut'), case
+                if not (case.startswith('interrupt') or case == 'uncertain-etcd-stop'):
+                    assert not (root / JOURNAL).exists(), case
+                    continue
+                journal = (root / JOURNAL).read_bytes()
+                assert b'BEGIN' in journal and b'COMPLETE' not in journal
+                assert (b'IRREVERSIBLE_ETCD_DELETE' in journal) == (case == 'interrupt-after-cut')
+                run(root, 'resume-refused', 'teardown-control-plane', 'kube-1', valid, 2, 'réconcilier sans relance')
+                assert (root / JOURNAL).read_bytes() == journal
+            else:
+                run(root, case, 'teardown-control-plane', 'kube-1', valid, 0, message)
+                assert not (root / 'var/lib/etcd/member').exists()
+                cp_proof = proof(run(root, 'control-plane-verify', 'verify-teardown-control-plane', 'kube-1', valid, 0, 'SEC65_RECEIPT:'))
+                run(root, 'no-destructive-replay', 'teardown-control-plane', 'kube-1', valid, 2, 'utiliser la vérification')
+                out = run(first, 'prepare-blocked', 'prepare', 'kube-2', valid, 2, 'preuve manquante : kube-1')
+                assert 'FIXTURE-PREPARE' not in out
+                run(first, 'prepare-gate', 'prepare', 'kube-2', valid | {'kube-1': cp_proof}, 0, 'SEC65_PREPARE_UNMASKED')
+                run(first, 'prepare-replay', 'prepare', 'kube-2', valid | {'kube-1': cp_proof}, 0, 'SEC65_PREPARE_ALLOWED')
+
+
+if __name__ == '__main__':
+    os.umask(0o022)
+    if len(sys.argv) > 1:
+        _, _, case, root, *rest = sys.argv
+        transport(case, Path(root), *rest)
+    else:
+        exercise()

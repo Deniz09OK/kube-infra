@@ -29,10 +29,10 @@
       - "kubeadm-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
       - "kubelet-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
       - "kubectl-{{ kube_version }}-{{ kube_rpm_release }}.aarch64"
-      - cri-tools
     state: present
     allow_downgrade: false
     disable_gpg_check: false
+    install_weak_deps: false
 
 - name: Vérifier les NEVRA des outils après DNF (y compris si une version plus récente est déjà présente)
   ansible.builtin.import_tasks: ../../common/tasks/rpm.yml
