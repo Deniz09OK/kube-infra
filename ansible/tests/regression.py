@@ -224,6 +224,10 @@ def main():
     ansible = shutil.which('ansible-playbook')
     if not ansible or os.geteuid() == 0:
         sys.exit('Utiliser Ansible et un compte local non root.')
+    # Aucun RPM Kubernetes 1.37 ne tire cri-tools : sur une VM nue, crictl manque s'il n'est pas demandé.
+    role = (HERE.parent / 'roles/kubernetes/tasks/main.yml').read_text()
+    if '- "cri-tools-{{ cri_tools_rpm }}.aarch64"' not in role:
+        sys.exit('cri-tools doit être installé explicitement')
     with TemporaryDirectory(prefix='sec65-regression-') as name:
         root = Path(name)
         bin_dir = root / 'bin'

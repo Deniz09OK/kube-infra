@@ -3,6 +3,8 @@ ansible_connection: local
 ansible_user: ec2-user
 kube_version: "1.37.4"
 kube_rpm_release: "150500.1.1"
+# crictl : depuis la 1.37, aucun RPM Kubernetes ne dépend de cri-tools.
+cri_tools_rpm: "1.37.0-150500.1.1"
 # IP privée VPC explicite du control plane, à valider avant la reconstruction.
 kube_api_private_ip: "10.0.0.98"
 kube_control_plane_endpoint: "{{ kube_api_private_ip }}:6443"
