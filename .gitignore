@@ -1,0 +1,12 @@
+# Journaux de scripts/cluster.py
+/.cluster/
+# Accès au cluster et fichiers de campagne : jamais dans Git
+kubeconfig*
+*.kubeconfig
+admin.conf
+*.key
+*.pem
+*.token
+plan-*.json
+recus-*.json
+__pycache__/
